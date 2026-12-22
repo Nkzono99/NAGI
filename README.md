@@ -34,16 +34,16 @@ pip install .                                     # Python の nagi（読み込�
 ## 使い方
 
 ```bash
-nagi init landau_1d1v                    # 雛形を書く（ほかに sheath_1d1v、probe_2d2v）
-nagi-sim landau_1d1v.toml --check        # 入力を確かめ、必要なメモリを見る
-nagi-sim landau_1d1v.toml                # 計算する
-nagi info output                         # 状態と保存則
-nagi plot output                         # 図
+nagi init landau_1d1v            # 雛形を nagi.toml に書く（ほかに sheath_1d1v、probe_2d2v）
+nagi-sim nagi.toml --check       # 入力を確かめ、必要なメモリを見る
+nagi-sim nagi.toml               # 計算する
+nagi info output                 # 状態と保存則
+nagi plot output                 # 図
 ```
 
-並列では `OMP_NUM_THREADS=8 mpiexec -n 4 nagi-sim input.toml` のように起動します。rank どうしが同じコアを共有すると
+並列では `OMP_NUM_THREADS=8 mpiexec -n 4 nagi-sim nagi.toml` のように起動します。rank どうしが同じコアを共有すると
 100 倍以上遅くなるので、コアの割り当て（Intel MPI では `I_MPI_PIN_DOMAIN=omp`）を確かめてください。
-途中で止まった計算は `nagi-sim input.toml --resume` で続きから進みます。
+途中で止まった計算は `nagi-sim nagi.toml --resume` で続きから進みます。
 
 ## 文書
 
