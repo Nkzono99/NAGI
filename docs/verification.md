@@ -39,7 +39,7 @@
 |---|---|
 | Intel ifx 2023.2 + Intel MPI、`release` | 全テスト |
 | 同、`debug`（実行時検査つき） | 全テスト |
-| GNU Fortran 8.5 + Intel MPI | 1D1V の例題が ifx と 8 桁一致。速さは約 1/7 |
+| GNU Fortran 8.5 + Intel MPI、`release` | 全テスト。1D1V の例題は ifx と 8 桁一致し、速さは約 1/7 |
 
 ## 速さ
 

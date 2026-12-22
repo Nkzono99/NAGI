@@ -21,7 +21,7 @@
 
 ## インストール
 
-MPI の Fortran コンパイラ（Intel `mpiifx` で確認）と [fpm](https://fpm.fortran-lang.org/) が要ります。
+MPI の Fortran コンパイラ（Intel `mpiifx` と GNU Fortran で確認）と [fpm](https://fpm.fortran-lang.org/) が要ります。
 
 ```bash
 scripts/build.sh                                  # build/release/bin/nagi-sim
