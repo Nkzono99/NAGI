@@ -15,11 +15,11 @@ if [[ -z "${FC:-}" || "${FC}" == f77 || "${FC}" == ifort || "${FC}" == ifx || "$
 fi
 [[ -n "$FC" ]] || { echo "no MPI Fortran compiler found; load an MPI module or set FC" >&2; exit 1; }
 profile="${PROFILE:-release}"
-# Without if/pipefail trouble: ask the wrapper which compiler it calls.
+# Ask the wrapper which compiler it calls.
 version="$("$FC" --version 2>/dev/null || true)"
 case "$version" in
   *IFORT*|*IFX*|*ifx*|*ifort*)
-    base="-fpp -qopenmp -standard-semantics -assume nostd_mod_proc_name -diag-disable=10448,5268"
+    base="-fpp -qopenmp -diag-disable=10448,5268"
     if [[ "$profile" == debug ]]; then
       flags="$base -O0 -g -traceback -check all,noarg_temp_created -fpe0 -ftz"
     else

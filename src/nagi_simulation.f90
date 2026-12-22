@@ -32,6 +32,9 @@ module nagi_simulation
     real(dp) :: field_energy = 0
     integer :: step = 0
     logical :: resumed = .false., synced = .true.
+    logical :: appends = .false.               ! goes on writing the files of the interrupted run
+    integer :: first_step = 0
+    real(dp) :: told = 0                       ! when status.json was last written
     integer :: slot = 0
     real(dp) :: seconds(4) = 0, began = 0
     integer(i8) :: updates = 0
@@ -73,7 +76,14 @@ contains
     allocate (sim%number0(size(cfg%species)))
     call count_particles(sim, sim%number0)
     if (sim%dom%rank == 0) call make_directory(trim(cfg%output)//'/fields')
-    if (resume) call read_checkpoint(sim)
+    if (resume) then
+      call read_checkpoint(sim, trim(cfg%output)//'/checkpoint')
+      sim%appends = .true.
+    else if (cfg%resume_from /= '') then
+      call read_checkpoint(sim, trim(cfg%resume_from)//'/checkpoint')
+      sim%slot = 0
+    end if
+    sim%first_step = sim%step
     call open_output(sim)
   end subroutine setup
 
@@ -120,7 +130,7 @@ contains
   subroutine run(sim)
     type(simulation_t), intent(inout) :: sim
     integer :: n, ierr
-    logical :: due, stopping
+    logical :: due, stopping, tell
     real(dp) :: t0
     associate (cfg => sim%cfg)
       call write_status(sim, 'running')
@@ -149,6 +159,9 @@ contains
           if (is_due(cfg%checkpoint_every, n) .or. stopping .or. (cfg%checkpoint_every > 0 .and. n == cfg%steps)) &
             call write_checkpoint(sim)
           sim%seconds(T_OUTPUT) = sim%seconds(T_OUTPUT) + wall_time() - t0
+          tell = wall_time() - sim%told > 30
+          call MPI_Bcast(tell, 1, MPI_LOGICAL, 0, sim%dom%comm, ierr)
+          if (tell) call write_status(sim, 'running')
         end if
         if (stopping .and. n < cfg%steps) then
           call write_status(sim, 'stopped')
@@ -274,7 +287,7 @@ contains
     allocate (sim%fields(0), sim%phase(size(sim%cfg%phase)), sim%phase_steps(size(sim%cfg%phase)))
     names = field_names(sim%cfg)
     if (sim%dom%rank /= 0) return
-    last = merge(sim%step, -1, sim%resumed)
+    last = merge(sim%step, -1, sim%appends)
     call copy_text(trim(sim%cfg%path), dir//'/input.toml')
     call write_meta(sim, names)
     open (newunit=unit, file=dir//'/solid.npy', access='stream', form='unformatted', status='replace')
@@ -668,11 +681,12 @@ contains
 
   !> status.json: the last word on whether a run finished.
   subroutine write_status(sim, state)
-    type(simulation_t), intent(in) :: sim
+    type(simulation_t), intent(inout) :: sim
     character(*), intent(in) :: state
     real(dp) :: seconds(5), slowest(5)
     integer(i8) :: updates
     integer :: u, ierr
+    sim%told = wall_time()
     seconds = [sim%seconds, wall_time() - sim%began]
     call MPI_Reduce(seconds, slowest, 5, MPI_DOUBLE_PRECISION, MPI_MAX, 0, sim%dom%comm, ierr)
     call MPI_Reduce(sim%updates, updates, 1, MPI_INTEGER8, MPI_SUM, 0, sim%dom%comm, ierr)
@@ -680,7 +694,8 @@ contains
     open (newunit=u, file=trim(sim%cfg%output)//'/status.json', status='replace', action='write')
     write (u, '(a)') '{'
     write (u, '(a)') '  "status": "'//state//'",'
-    write (u, '(a)') '  "step": '//num(sim%step)//', "steps": '//num(sim%cfg%steps)//', "time": '//num(sim%step*sim%cfg%dt)//','
+    write (u, '(a)') '  "first_step": '//num(sim%first_step)//', "step": '//num(sim%step)//', "steps": '//num(sim%cfg%steps) &
+      //', "time": '//num(sim%step*sim%cfg%dt)//','
     write (u, '(a)') '  "seconds": {"space": '//num(slowest(T_SPACE))//', "field": '//num(slowest(T_FIELD)) &
       //', "velocity": '//num(slowest(T_KICK))//', "output": '//num(slowest(T_OUTPUT))//', "total": '//num(slowest(5))//'},'
     write (u, '(a)') '  "cell_updates_per_second": '//num(updates/max(slowest(T_SPACE) + slowest(T_KICK), 1.0e-9_dp))
@@ -754,8 +769,10 @@ contains
     call MPI_Barrier(sim%dom%comm, ierr)
   end subroutine write_checkpoint
 
-  subroutine read_checkpoint(sim)
+  !> The newer complete slot in `base`.
+  subroutine read_checkpoint(sim, base)
     type(simulation_t), intent(inout) :: sim
+    character(*), intent(in) :: base
     character(:), allocatable :: dir
     character(32) :: line
     real(dp), allocatable :: cells(:, :), qv(:)
@@ -764,7 +781,7 @@ contains
     best = 0
     sim%step = -1
     do slot = 1, 2
-      dir = trim(sim%cfg%output)//'/checkpoint/'//merge('a', 'b', slot == 1)
+      dir = base//'/'//merge('a', 'b', slot == 1)
       open (newunit=u, file=dir//'/state.txt', status='old', action='read', iostat=stat)
       if (stat /= 0) cycle
       read (u, '(a)', iostat=stat) line
@@ -775,9 +792,9 @@ contains
         sim%step = step
       end if
     end do
-    if (best == 0) call input_error('--resume: no complete checkpoint in '//trim(sim%cfg%output)//'/checkpoint')
+    if (best == 0) call input_error('no complete checkpoint in '//base)
     sim%slot = best
-    dir = trim(sim%cfg%output)//'/checkpoint/'//merge('a', 'b', best == 1)
+    dir = base//'/'//merge('a', 'b', best == 1)
     open (newunit=u, file=dir//'/state.txt', status='old', action='read', recl=8192)
     read (u, '(a)') line
     read (u, *) step, k

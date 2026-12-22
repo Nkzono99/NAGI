@@ -1,0 +1,38 @@
+[build-system]
+build-backend = "setuptools.build_meta"
+requires = ["setuptools>=77"]
+
+[project]
+name = "nagi-sim"
+version = "0.1.0"
+description = "NAGI: a parallel Vlasov-Poisson solver for plasmas and their surfaces. Reader, plots and runops adapter."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["numpy", "matplotlib"]
+
+[project.optional-dependencies]
+test = ["pytest", "scipy"]
+
+[project.scripts]
+nagi = "nagi.cli:main"
+
+[project.entry-points."runops.adapters"]
+nagi = "nagi.runops_adapter:Adapter"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+nagi = ["templates/*.toml", "agent_context/skills/*/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["python", "tests"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

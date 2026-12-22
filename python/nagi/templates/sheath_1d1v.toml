@@ -1,0 +1,66 @@
+# A floating wall that emits electrons, facing a plasma. SI units, temperatures in eV.
+# 5 electrons and protons per cm^3 at 10 eV; the Debye length is 10.5 m and 1/omega_pe is 7.9 us.
+[run]
+title = "Emitting floating wall"
+units = "SI"
+dt = 4.0e-7
+end_time = 8.0e-4
+
+[grid]
+cells = [400]
+lower = [0]
+upper = [200]
+
+[boundary]
+# The wall keeps the charge it collects; the field behind it is zero.
+x1_lower = { particles = "absorb", field = "floating" }
+# The plasma beyond the upper face: undisturbed Maxwellians enter, everything may leave.
+x1_upper = { particles = "reservoir", field = "potential", value = 0 }
+
+[[species]]
+name = "electron"
+charge = -1              # elementary charges
+mass = 1                 # electron masses
+cells = [256]
+lower = [-1.0e7]
+upper = [1.0e7]
+[[species.maxwellian]]
+density = 5.0e6
+temperature = 10
+
+[[species]]
+name = "proton"
+charge = 1
+mass = 1836.15
+cells = [96]
+lower = [-6.0e5]
+upper = [1.0e5]
+[[species.maxwellian]]
+density = 5.0e6
+drift = [-3.0e5]
+temperature = 10
+
+[[species]]
+name = "photoelectron"
+charge = -1
+mass = 1
+cells = [256]
+lower = [-5.0e6]
+upper = [5.0e6]
+empty = true             # none at the start
+
+[[emission]]
+surface = "x1_lower"
+species = "photoelectron"
+flux = 2.8e13            # particles per m^2 and s (4.5 uA/m^2)
+temperature = 2.2
+
+[output]
+history_every = 10
+fields_every = 100
+checkpoint_every = 1000
+
+[[output.phase]]
+species = "photoelectron"
+axes = ["x1", "v1"]
+every = 200

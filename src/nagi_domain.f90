@@ -178,8 +178,8 @@ contains
         end if
       end do
     end do
-    if (dims(1) == 0) call input_error(itoa(nranks)//' MPI ranks do not fit the grid: every block needs at least ' &
-                                       //itoa(maxval(h(1:ndim)))//' cells per dimension')
+    if (dims(1) == 0) call input_error(itoa(nranks)//' MPI ranks do not fit the grid: a sweep reads ' &
+        //itoa(maxval(h(1:ndim)))//' ghost cells, and a block cannot be narrower; use fewer ranks or a smaller dt')
   end subroutine choose_dims
 
   ! ---- bodies --------------------------------------------------------

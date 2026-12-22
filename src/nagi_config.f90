@@ -68,7 +68,7 @@ module nagi_config
   end type phase_t
 
   type :: config_t
-    character(PATH_LEN) :: path = '', input_dir = ''
+    character(PATH_LEN) :: path = '', input_dir = '', resume_from = ''
     character(256) :: title = ''
     type(units_t) :: units
     integer :: ndim = 1, vdim = 1
@@ -142,7 +142,8 @@ contains
     character(:), allocatable :: s
     real(dp) :: end_time
     call need_table(top, 'run', t)
-    call only(t, 'run', [character(12) :: 'title', 'units', 'dt', 'steps', 'end_time', 'limiter', 'walltime'])
+    call only(t, 'run', [character(12) :: 'title', 'units', 'dt', 'steps', 'end_time', 'limiter', 'walltime', &
+                         'resume_from'])
     cfg%title = text(t, 'run', 'title', '')
     s = text(t, 'run', 'units', 'normalized')
     select case (s)
@@ -171,6 +172,10 @@ contains
     case default; call input_error('run.limiter must be "mp", "positive" or "none"')
     end select
     cfg%walltime = number(t, 'run', 'walltime', 0.0_dp)
+    if (t%has_key('resume_from')) then
+      cfg%resume_from = text(t, 'run', 'resume_from')
+      if (cfg%resume_from(1:1) /= '/') cfg%resume_from = trim(cfg%input_dir)//'/'//trim(cfg%resume_from)
+    end if
   end subroutine read_run
 
   subroutine read_grid(top, cfg)

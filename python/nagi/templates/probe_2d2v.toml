@@ -1,0 +1,64 @@
+# A floating conductor in a flowing plasma, lit from the upstream side.
+# Lengths are Debye lengths, times 1/omega_pe, speeds the electron thermal speed.
+[run]
+title = "Lit floating cylinder in a flow"
+dt = 0.1
+end_time = 60
+
+[grid]
+cells = [160, 128]
+lower = [0, 0]
+upper = [20, 16]
+
+[boundary]
+x1_lower = { particles = "reservoir", field = "potential", value = 0 }
+x1_upper = { particles = "reservoir", field = "potential", value = 0 }
+x2 = "periodic"
+
+[[species]]
+name = "electron"
+charge = -1
+mass = 1
+cells = [48, 48]
+lower = [-5, -5]
+upper = [5, 5]
+[[species.maxwellian]]
+density = 1
+drift = [0.2, 0]
+temperature = 1
+
+[[species]]
+name = "ion"
+charge = 1
+mass = 100
+cells = [40, 40]
+lower = [-0.4, -0.6]
+upper = [0.8, 0.6]
+[[species.maxwellian]]
+density = 1
+drift = [0.2, 0]
+temperature = 1
+
+[[body]]
+name = "cylinder"
+shape = "sphere"         # a circle in two dimensions
+center = [7, 8]
+radius = 2
+material = "conductor"   # no potential given: it floats
+
+[[emission]]
+surface = "cylinder"
+species = "electron"
+flux = 0.2
+temperature = 0.3
+direction = [1, 0, 0]    # the way the light travels
+
+[output]
+history_every = 5
+fields_every = 50
+checkpoint_every = 300
+
+[[output.phase]]
+species = "ion"
+axes = ["x1", "v1"]
+every = 100
