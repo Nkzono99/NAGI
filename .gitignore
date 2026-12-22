@@ -1,0 +1,11 @@
+build/
+bin/
+logs/
+__pycache__/
+*.egg-info/
+.venv/
+dist/
+output/
+*.mod
+*.o
+*.optrpt

@@ -1,0 +1,632 @@
+!> Distribution functions: storage, initial state, sweeps in space and velocity, moments.
+module nagi_kinetic
+  use mpi
+  use nagi_base
+  use nagi_config
+  use nagi_advect
+  use nagi_domain
+  implicit none
+  private
+  public :: plasma_t, init_plasma, sweep_space, kick, moments, max_shift, kick_t, plan_kick, NMOMENT
+
+  !> Emission from walls of one kind, for one species.
+  type :: source_t
+    real(dp), allocatable :: profile(:, :)          ! (iv, 6): unit flux through a wall with that normal
+    real(dp), allocatable :: amplitude(:, :)        ! (wall, d)
+  end type source_t
+
+  type :: plasma_t
+    type(species_t) :: cfg
+    integer :: nv = 1                               ! velocity cells
+    integer :: limiter = LIMIT_MP
+    real(dp) :: dvol = 1                            ! velocity volume of a cell
+    real(dp), allocatable :: v(:, :)                ! (iv, 3) cell centres
+    real(dp), allocatable :: f(:, :)                ! (iv, cell)
+    real(dp), allocatable :: reservoir(:)           ! (iv)
+    type(source_t), allocatable :: source(:)
+    integer, allocatable :: chunk(:)                ! first velocity of each chunk, and nv+1
+    real(dp), allocatable :: absorbed(:), emitted(:) ! numbers since the start, by surface
+  end type plasma_t
+
+  !> Shifts along velocities that advance dv/dt = q/m (E + v x B) over dt.
+  type :: kick_t
+    integer :: n = 0
+    integer :: dim(5) = 0
+    real(dp) :: tau(5) = 0                          ! effective time of each shift
+  end type kick_t
+
+  integer, parameter :: CHUNK_TARGET = 256
+  integer, parameter :: NMOMENT = 8
+
+contains
+
+  !> Largest number of cells a value travels along d in dt.
+  pure real(dp) function max_shift(cfg, d, dt)
+    type(config_t), intent(in) :: cfg
+    integer, intent(in) :: d
+    real(dp), intent(in) :: dt
+    integer :: s
+    max_shift = 0
+    if (d > cfg%ndim) return
+    do s = 1, size(cfg%species)
+      max_shift = max(max_shift, max(abs(cfg%species(s)%vlo(d)), abs(cfg%species(s)%vhi(d)))*dt/cfg%dx(d))
+    end do
+  end function max_shift
+
+  subroutine init_plasma(p, is, cfg, dom)
+    type(plasma_t), intent(out) :: p
+    integer, intent(in) :: is
+    type(config_t), intent(in) :: cfg
+    type(domain_t), intent(in) :: dom
+    integer :: iv, i, j, k, c, d, m, nc
+    real(dp) :: x(3), g, e
+    p%cfg = cfg%species(is)
+    p%nv = product(p%cfg%nv)
+    p%limiter = cfg%limiter
+    p%dvol = product(p%cfg%dv)
+    allocate (p%v(p%nv, 3))
+    iv = 0
+    do k = 1, p%cfg%nv(3)
+      do j = 1, p%cfg%nv(2)
+        do i = 1, p%cfg%nv(1)
+          iv = iv + 1
+          p%v(iv, :) = p%cfg%vlo + ([i, j, k] - 0.5_dp)*p%cfg%dv
+        end do
+      end do
+    end do
+    allocate (p%reservoir(p%nv))
+    p%reservoir = 0
+    do m = 1, size(p%cfg%maxwellian)
+      call add_maxwellian(p, p%cfg%maxwellian(m), cfg%vdim, p%reservoir)
+    end do
+    ! Chunks hold whole rows of v1, so sweeps in space work on contiguous velocities.
+    m = p%cfg%nv(1)*max(1, CHUNK_TARGET/p%cfg%nv(1))
+    nc = (p%nv + m - 1)/m
+    allocate (p%chunk(nc + 1))
+    p%chunk = [(1 + (i - 1)*m, i=1, nc), p%nv + 1]
+    allocate (p%f(p%nv, dom%ncell))
+    !$omp parallel do private(i, j, k, x, g, e, m, d, iv) schedule(static)
+    do c = 1, dom%ncell
+      i = mod(c - 1, dom%n(1)) + 1
+      j = mod((c - 1)/dom%n(1), dom%n(2)) + 1
+      k = (c - 1)/(dom%n(1)*dom%n(2)) + 1
+      x = dom%off + [i, j, k] - 0.5_dp
+      g = 1
+      do m = 1, size(p%cfg%perturbation)
+        ! Mean of the cosine over the cell.
+        e = p%cfg%perturbation(m)%amplitude
+        do d = 1, dom%ndim
+          e = e*sinc(acos(-1.0_dp)*p%cfg%perturbation(m)%mode(d)/dom%nglob(d))
+        end do
+        g = g + e*cos(2*acos(-1.0_dp)*sum(p%cfg%perturbation(m)%mode*x/dom%nglob) + p%cfg%perturbation(m)%phase)
+      end do
+      if (p%cfg%empty .or. dom%solid(dom%off(1) + i, dom%off(2) + j, dom%off(3) + k) /= 0) g = 0
+      do iv = 1, p%nv
+        p%f(iv, c) = g*p%reservoir(iv)
+      end do
+    end do
+    call init_sources(p, is, cfg, dom)
+    allocate (p%absorbed(6 + size(cfg%body)), p%emitted(6 + size(cfg%body)))
+    p%absorbed = 0
+    p%emitted = 0
+  end subroutine init_plasma
+
+  pure real(dp) function sinc(x)
+    real(dp), intent(in) :: x
+    sinc = 1
+    if (abs(x) > 1.0e-8_dp) sinc = sin(x)/x
+  end function sinc
+
+  !> Values at the cell centres, scaled so that the sum over the grid gives the density.
+  subroutine add_maxwellian(p, mx, vdim, f)
+    type(plasma_t), intent(in) :: p
+    type(maxwell_t), intent(in) :: mx
+    integer, intent(in) :: vdim
+    real(dp), intent(inout) :: f(:)
+    real(dp) :: g(size(f)), total
+    integer :: d
+    g = 0
+    do d = 1, vdim
+      g = g - 0.5_dp*p%cfg%m*(p%v(:, d) - mx%drift(d))**2/mx%temperature(d)
+    end do
+    g = exp(max(g, -700.0_dp))
+    total = sum(g)*p%dvol
+    if (.not. total > 0) call input_error('a Maxwellian of '//trim(p%cfg%name)//' lies outside its velocity grid')
+    ! The exact integral, unless the grid is too coarse to sample the Maxwellian.
+    f = f + mx%density*g/total
+  end subroutine add_maxwellian
+
+  ! ---- emission ------------------------------------------------------
+
+  subroutine init_sources(p, is, cfg, dom)
+    type(plasma_t), intent(inout) :: p
+    integer, intent(in) :: is
+    type(config_t), intent(in) :: cfg
+    type(domain_t), intent(in) :: dom
+    integer :: k, e, d, w, side, nw
+    real(dp) :: cosine
+    allocate (p%source(count(cfg%emission%species == is)))
+    k = 0
+    do e = 1, size(cfg%emission)
+      if (cfg%emission(e)%species /= is) cycle
+      k = k + 1
+      nw = maxval(dom%walls%n)
+      allocate (p%source(k)%profile(p%nv, 6), p%source(k)%amplitude(max(nw, 1), 3))
+      p%source(k)%profile = 0
+      p%source(k)%amplitude = 0
+      do d = 1, cfg%ndim
+        do side = 1, 2
+          call half_maxwellian(p, cfg%emission(e)%temperature, d, 2*side - 3, cfg%vdim, p%source(k)%profile(:, 2*(d - 1) + side))
+        end do
+        associate (wall => dom%walls(d))
+          do w = 1, wall%n
+            if (wall%surface(w) /= cfg%emission(e)%surface) cycle
+            cosine = 1
+            if (cfg%emission(e)%directional) then
+              cosine = -cfg%emission(e)%direction(d)*wall%normal(w)
+              if (cosine <= 0) cycle
+              if (shadowed(dom, d, w, cfg%emission(e)%direction)) cycle
+            end if
+            p%source(k)%amplitude(w, d) = cfg%emission(e)%flux*cosine
+          end do
+        end associate
+      end do
+    end do
+  end subroutine init_sources
+
+  !> exp(-m v^2 / 2T) for velocities leaving a wall (normal along +-d), carrying unit flux.
+  subroutine half_maxwellian(p, temperature, d, normal, vdim, g)
+    type(plasma_t), intent(in) :: p
+    real(dp), intent(in) :: temperature
+    integer, intent(in) :: d, normal, vdim
+    real(dp), intent(out) :: g(:)
+    real(dp) :: flux
+    integer :: j
+    g = 0
+    do j = 1, vdim
+      g = g - 0.5_dp*p%cfg%m*p%v(:, j)**2/temperature
+    end do
+    g = merge(exp(max(g, -700.0_dp)), 0.0_dp, p%v(:, d)*normal > 0)
+    flux = sum(abs(p%v(:, d))*g)*p%dvol
+    if (flux > 0) g = g/flux
+  end subroutine half_maxwellian
+
+  !> Whether a body blocks the light that reaches the centre of wall w (light travels along dir).
+  logical function shadowed(dom, d, w, dir)
+    type(domain_t), intent(in) :: dom
+    integer, intent(in) :: d, w
+    real(dp), intent(in) :: dir(3)
+    real(dp) :: x(3), step(3), tnext(3), u(3)
+    integer :: idx(3), k, moves, inc(3)
+    shadowed = .false.
+    if (.not. dom%any_body) return
+    idx = line_index(dom, d, dom%walls(d)%line(w))
+    idx(d) = dom%off(d) + dom%walls(d)%face(w) + merge(1, 0, dom%walls(d)%normal(w) > 0)  ! the fluid cell
+    x = idx - 0.5_dp
+    x(d) = dom%off(d) + dom%walls(d)%face(w)
+    u = -dir/dom%dx                       ! towards the source, in cells
+    u(dom%ndim + 1:3) = 0
+    do k = 1, 3
+      if (u(k) > 0) then
+        inc(k) = 1
+        step(k) = 1/u(k)
+        tnext(k) = (idx(k) - x(k))/u(k)
+      else if (u(k) < 0) then
+        inc(k) = -1
+        step(k) = -1/u(k)
+        tnext(k) = (idx(k) - 1 - x(k))/u(k)
+      else
+        inc(k) = 0
+        step(k) = huge(1.0_dp)
+        tnext(k) = huge(1.0_dp)
+      end if
+    end do
+    if (all(inc == 0)) return
+    ! Light grazing along a periodic direction would run for ever: stop after 1000 domains.
+    do moves = 1, 1000*sum(dom%nglob)
+      k = minloc(tnext, dim=1)
+      idx(k) = idx(k) + inc(k)
+      tnext(k) = tnext(k) + step(k)
+      if (idx(k) < 1 .or. idx(k) > dom%nglob(k)) then
+        if (.not. dom%periodic(k)) return
+        idx(k) = modulo(idx(k) - 1, dom%nglob(k)) + 1
+      end if
+      if (dom%solid(idx(1), idx(2), idx(3)) /= 0) then
+        shadowed = .true.
+        return
+      end if
+    end do
+  end function shadowed
+
+  ! ---- space ---------------------------------------------------------
+
+  !> f(x) <- f(x - v dt) along d. charge(face, line) collects the charge per unit area each
+  !> wall gains, for surfaces that keep it where it lands.
+  subroutine sweep_space(p, dom, d, dt, charge)
+    type(plasma_t), intent(inout) :: p
+    type(domain_t), intent(in) :: dom
+    integer, intent(in) :: d
+    real(dp), intent(in) :: dt
+    real(dp), intent(inout) :: charge(0:, :)
+    real(dp), allocatable :: below(:, :, :), above(:, :, :), coef(:, :), gain(:, :), give(:, :)
+    integer, allocatable :: sgn(:), shift(:)
+    integer :: h, nl, nc, iv, t, ic, w
+    real(dp) :: a, c(NCOEF), unit, area
+    h = dom%h(d)
+    nl = dom%nline(d)
+    nc = size(p%chunk) - 1
+    allocate (below(p%nv, h, nl), above(p%nv, h, nl), coef(p%nv, NCOEF), sgn(p%nv), shift(p%nv))
+    allocate (gain(nc, dom%walls(d)%n), give(nc, dom%walls(d)%n))
+    gain = 0
+    give = 0
+    call exchange_halo(p, dom, d, below, above)
+    !$omp parallel private(a, c)
+    !$omp do schedule(static)
+    do iv = 1, p%nv
+      call split_shift(p%v(iv, d)*dt/dom%dx(d), sgn(iv), shift(iv), a)
+      call flux_coefs(a, c)
+      coef(iv, :) = c
+    end do
+    !$omp do collapse(2) schedule(static)
+    do t = 1, nl
+      do ic = 1, nc
+        call sweep_line(p, dom, d, t, ic, coef, sgn, shift, below(1, 1, t), above(1, 1, t), gain, give)
+      end do
+    end do
+    !$omp end parallel
+    ! f per cell width -> number per unit area; the area is that of a cell face.
+    unit = p%dvol*dom%dx(d)
+    area = dom%volume/dom%dx(d)
+    do w = 1, dom%walls(d)%n
+      if (.not. dom%walls(d)%owned(w)) cycle
+      associate (s => dom%walls(d)%surface(w))
+        a = sum(gain(:, w))*unit
+        p%absorbed(s) = p%absorbed(s) + a*area
+        p%emitted(s) = p%emitted(s) + sum(give(:, w))*unit*area
+        a = (a - sum(give(:, w))*unit)*p%cfg%q
+        charge(dom%walls(d)%face(w), dom%walls(d)%line(w)) = charge(dom%walls(d)%face(w), dom%walls(d)%line(w)) + a
+      end associate
+    end do
+  end subroutine sweep_space
+
+  !> One line, one chunk of velocities.
+  subroutine sweep_line(p, dom, d, t, ic, coef, sgn, shift, below, above, gain, give)
+    type(plasma_t), intent(inout) :: p
+    type(domain_t), intent(in) :: dom
+    integer, intent(in) :: d, t, ic, sgn(:), shift(:)
+    real(dp), intent(in) :: coef(p%nv, NCOEF), below(p%nv, *), above(p%nv, *)
+    real(dp), intent(inout) :: gain(:, :), give(:, :)
+    integer :: n, h, v0, m, i, j, k, c0, st, r, r0, r1, i0, i1, nloc, s, jin
+    integer :: up, down, first, last, inflow, outflow          ! the ends as the current velocities see them
+    logical :: forward
+    real(dp) :: q(p%chunk(ic + 1) - p%chunk(ic), 0:dom%n(d) + 2*dom%h(d) + 6)
+    real(dp) :: pin(p%chunk(ic + 1) - p%chunk(ic)), pout(p%chunk(ic + 1) - p%chunk(ic)), total
+    integer :: src(-2:dom%n(d) + 2), dst(dom%n(d)), in_lo, in_hi, out_lo, out_hi
+    n = dom%n(d)
+    h = dom%h(d)
+    st = dom%stride(d)
+    v0 = p%chunk(ic) - 1
+    m = p%chunk(ic + 1) - p%chunk(ic)
+    c0 = dom%line0(t, d)
+    ! Column h+i holds cell i. Six more columns hold what lies beyond the walls of a run.
+    in_lo = n + 2*h + 1
+    in_hi = in_lo + 1
+    out_lo = in_lo + 2
+    out_hi = in_lo + 4
+    do i = 1, h
+      q(:, i) = below(v0 + 1:v0 + m, i)
+      q(:, h + n + i) = above(v0 + 1:v0 + m, i)
+    end do
+    do i = 1, n
+      q(:, h + i) = p%f(v0 + 1:v0 + m, c0 + (i - 1)*st)
+    end do
+    associate (wall => dom%walls(d))
+      do r = wall%start(t), wall%start(t + 1) - 1
+        i0 = max(wall%a(r), 1)
+        i1 = min(wall%b(r), n)
+        nloc = i1 - i0 + 1
+        if (wall%lo(r) /= 0) then
+          call inflow_column(wall%lo(r), q(:, in_lo))
+          call extrapolate(q(:, h + wall%a(r)), q(:, h + min(wall%a(r) + 1, wall%b(r))), q(:, out_lo), q(:, out_lo + 1))
+        end if
+        if (wall%hi(r) /= 0) then
+          call inflow_column(wall%hi(r), q(:, in_hi))
+          call extrapolate(q(:, h + wall%b(r)), q(:, h + max(wall%b(r) - 1, wall%a(r))), q(:, out_hi), q(:, out_hi + 1))
+        end if
+        r0 = 1
+        do while (r0 <= m)
+          r1 = r0
+          do while (r1 < m)
+            if (sgn(v0 + r1 + 1) /= sgn(v0 + r0) .or. shift(v0 + r1 + 1) /= shift(v0 + r0)) exit
+            r1 = r1 + 1
+          end do
+          s = shift(v0 + r0)
+          forward = sgn(v0 + r0) > 0
+          ! Positions 1..nloc run downstream; the fluid of this run fills first..last.
+          if (forward) then
+            first = wall%a(r) - i0 + 1
+            last = wall%b(r) - i0 + 1
+            up = wall%lo(r); inflow = in_lo
+            down = wall%hi(r); outflow = out_hi
+          else
+            first = i1 - wall%b(r) + 1
+            last = i1 - wall%a(r) + 1
+            up = wall%hi(r); inflow = in_hi
+            down = wall%lo(r); outflow = out_lo
+          end if
+          do k = -2, nloc + 2
+            src(k) = column(k - s)
+          end do
+          do k = 1, nloc
+            dst(k) = c0 + (merge(i0 + k - 1, i1 - k + 1, forward) - 1)*st
+          end do
+          jin = -1
+          if (up /= 0) jin = min(first - 1 + s, nloc)
+          call advect_run(r1 - r0 + 1, nloc, q(r0, 0), m, src, coef(v0 + r0, 1), p%nv, p%limiter, jin, &
+                          p%f(v0 + r0, 1), p%nv, dst, pin(r0), pout(r0))
+          if (up /= 0) then
+            if (wall%owned(up)) then
+              total = 0
+              do i = r0, r1
+                total = total + (s + coef(v0 + i, 1))*q(i, inflow)
+              end do
+              give(ic, up) = give(ic, up) + total
+            end if
+          end if
+          if (down /= 0) then
+            if (wall%owned(down)) then
+              total = sum(pout(r0:r1))
+              do j = 0, s - 1
+                total = total + sum(q(r0:r1, column(nloc - j)))
+              end do
+              gain(ic, down) = gain(ic, down) + total
+            end if
+          end if
+          r0 = r1 + 1
+        end do
+      end do
+    end associate
+  contains
+    !> Column of q at position k as the current velocities see it.
+    pure integer function column(k)
+      integer, intent(in) :: k
+      if (k < first .and. up /= 0) then
+        column = inflow
+      else if (k > last .and. down /= 0) then
+        column = outflow + min(k - last, 2) - 1
+      else
+        column = h + merge(i0 + k - 1, i1 - k + 1, forward)
+      end if
+    end function column
+
+    subroutine inflow_column(w, col)
+      integer, intent(in) :: w
+      real(dp), intent(out) :: col(:)
+      integer :: k, side, s
+      s = dom%walls(d)%surface(w)
+      col = 0
+      if (s <= 6) then
+        if (dom%reservoir(s)) col = p%reservoir(v0 + 1:v0 + m)
+      end if
+      side = 2*(d - 1) + merge(2, 1, dom%walls(d)%normal(w) > 0)
+      do k = 1, size(p%source)
+        if (p%source(k)%amplitude(w, d) > 0) &
+          col = col + p%source(k)%amplitude(w, d)*p%source(k)%profile(v0 + 1:v0 + m, side)
+      end do
+    end subroutine inflow_column
+
+    pure subroutine extrapolate(q1, q2, e1, e2)
+      real(dp), intent(in) :: q1(:), q2(:)
+      real(dp), intent(out) :: e1(:), e2(:)
+      e1 = max(0.0_dp, 2*q1 - q2)
+      e2 = max(0.0_dp, 3*q1 - 2*q2)
+    end subroutine extrapolate
+  end subroutine sweep_line
+
+  !> The h layers next to the block along d, from the neighbours or the mirror image.
+  subroutine exchange_halo(p, dom, d, below, above)
+    type(plasma_t), intent(in) :: p
+    type(domain_t), intent(in) :: dom
+    integer, intent(in) :: d
+    real(dp), intent(out) :: below(:, :, :), above(:, :, :)
+    real(dp), allocatable :: slo(:, :, :), shi(:, :, :)
+    integer :: h, n, nl, st, t, k, c, ierr, vtype, req(4), iv, stepv, id, mirror(p%nv)
+    logical :: self
+    h = dom%h(d)
+    n = dom%n(d)
+    nl = dom%nline(d)
+    st = dom%stride(d)
+    self = dom%nbr(1, d) == dom%rank .and. dom%nbr(2, d) == dom%rank
+    if (self) then
+      !$omp parallel do private(k, c) schedule(static)
+      do t = 1, nl
+        c = dom%line0(t, d)
+        do k = 1, h
+          below(:, k, t) = p%f(:, c + (n - h + k - 1)*st)
+          above(:, k, t) = p%f(:, c + (k - 1)*st)
+        end do
+      end do
+      return
+    end if
+    allocate (slo(p%nv, h, nl), shi(p%nv, h, nl))
+    !$omp parallel do private(k, c) schedule(static)
+    do t = 1, nl
+      c = dom%line0(t, d)
+      do k = 1, h
+        slo(:, k, t) = p%f(:, c + (k - 1)*st)
+        shi(:, k, t) = p%f(:, c + (n - h + k - 1)*st)
+      end do
+      if (dom%nbr(1, d) == MPI_PROC_NULL) below(:, :, t) = 0
+      if (dom%nbr(2, d) == MPI_PROC_NULL) above(:, :, t) = 0
+    end do
+    ! One element is a whole velocity grid, so counts stay small.
+    call MPI_Type_contiguous(p%nv, MPI_DOUBLE_PRECISION, vtype, ierr)
+    call MPI_Type_commit(vtype, ierr)
+    call MPI_Irecv(below, h*nl, vtype, dom%nbr(1, d), 41, dom%comm, req(1), ierr)
+    call MPI_Irecv(above, h*nl, vtype, dom%nbr(2, d), 42, dom%comm, req(2), ierr)
+    call MPI_Isend(slo, h*nl, vtype, dom%nbr(1, d), 42, dom%comm, req(3), ierr)
+    call MPI_Isend(shi, h*nl, vtype, dom%nbr(2, d), 41, dom%comm, req(4), ierr)
+    call MPI_Waitall(4, req, MPI_STATUSES_IGNORE, ierr)
+    call MPI_Type_free(vtype, ierr)
+    if (.not. any(dom%reflect(:, d))) return
+    stepv = product(p%cfg%nv(1:d - 1))
+    do iv = 1, p%nv
+      id = mod((iv - 1)/stepv, p%cfg%nv(d))
+      mirror(iv) = iv + (p%cfg%nv(d) - 1 - 2*id)*stepv
+    end do
+    !$omp parallel do private(k) schedule(static)
+    do t = 1, nl
+      do k = 1, h
+        if (dom%reflect(1, d) .and. dom%nbr(1, d) == MPI_PROC_NULL) below(:, h + 1 - k, t) = slo(mirror, k, t)
+        if (dom%reflect(2, d) .and. dom%nbr(2, d) == MPI_PROC_NULL) above(:, k, t) = shi(mirror, h + 1 - k, t)
+      end do
+    end do
+  end subroutine exchange_halo
+
+  ! ---- velocity ------------------------------------------------------
+
+  !> Order and effective times of the shifts. Each shift moves v_i by dt*a_i, and a_i does not
+  !> depend on v_i. Around a field along one axis, tan(w dt/2)/w, sin(w dt)/w, tan(w dt/2)/w
+  !> make three shifts an exact rotation about the drift velocity (w = qB/m). A field with more
+  !> components gets the symmetric order 1 2 3 2 1, which is second order in w dt.
+  subroutine plan_kick(plan, s, b, vdim, dt)
+    type(kick_t), intent(out) :: plan
+    type(species_t), intent(in) :: s
+    real(dp), intent(in) :: b(3), dt
+    integer, intent(in) :: vdim
+    integer :: axis, i, j
+    real(dp) :: w, outer, inner
+    if (count(b /= 0) == 0) then
+      plan%n = vdim
+      plan%dim(1:3) = [1, 2, 3]
+      plan%tau(1:3) = dt
+    else if (count(b /= 0) == 1) then
+      axis = findloc(b /= 0, .true., dim=1)
+      w = s%q*b(axis)/s%m
+      if (abs(w*dt) >= 0.5_dp*acos(-1.0_dp)) call input_error('species '//trim(s%name)// &
+          ' turns by more than 90 degrees in one step; use a smaller dt')
+      outer = tan(0.5_dp*w*dt)/w
+      inner = sin(w*dt)/w
+      i = merge(2, 1, axis == 1)
+      j = merge(2, 3, axis == 3)
+      plan%dim(1:3) = [i, j, i]
+      plan%tau(1:3) = [outer, inner, outer]
+      plan%n = 3
+      if (vdim == 3) then
+        plan%n = 4
+        plan%dim(4) = axis
+        plan%tau(4) = dt
+      end if
+    else
+      if (norm2(b)*abs(s%q)/s%m*dt > 0.5_dp) call input_error('species '//trim(s%name)// &
+          ' turns by more than 0.5 rad in one step; an oblique external.b needs a smaller dt')
+      plan%n = 5
+      plan%dim = [1, 2, 3, 2, 1]
+      plan%tau = dt*[0.5_dp, 0.5_dp, 1.0_dp, 0.5_dp, 0.5_dp]
+    end if
+  end subroutine plan_kick
+
+  !> Advance the velocities of every fluid cell with its field e(3, cell).
+  subroutine kick(p, dom, plan, e, b)
+    type(plasma_t), intent(inout) :: p
+    type(domain_t), intent(in) :: dom
+    type(kick_t), intent(in) :: plan
+    real(dp), intent(in) :: e(:, :), b(3)
+    real(dp), allocatable :: work(:), v1(:), v2(:), v3(:)
+    integer :: c, k, n1, n2, n3, i1, i2, i3
+    logical, allocatable :: fluid(:)
+    n1 = p%cfg%nv(1)
+    n2 = p%cfg%nv(2)
+    n3 = p%cfg%nv(3)
+    v1 = p%cfg%vlo(1) + ([(k, k=1, n1)] - 0.5_dp)*p%cfg%dv(1)
+    v2 = p%cfg%vlo(2) + ([(k, k=1, n2)] - 0.5_dp)*p%cfg%dv(2)
+    v3 = p%cfg%vlo(3) + ([(k, k=1, n3)] - 0.5_dp)*p%cfg%dv(3)
+    allocate (fluid(dom%ncell))
+    c = 0
+    do i3 = 1, dom%n(3)
+      do i2 = 1, dom%n(2)
+        do i1 = 1, dom%n(1)
+          c = c + 1
+          fluid(c) = dom%solid(dom%off(1) + i1, dom%off(2) + i2, dom%off(3) + i3) == 0
+        end do
+      end do
+    end do
+    !$omp parallel private(work, k)
+    allocate (work(n1*(max(n2, n3) + 1)))
+    !$omp do schedule(static)
+    do c = 1, dom%ncell
+      if (.not. fluid(c)) cycle
+      do k = 1, plan%n
+        call kick_cell(p%f(1, c), n1, n2, n3, plan%dim(k), plan%tau(k)*p%cfg%q/p%cfg%m/p%cfg%dv(plan%dim(k)), &
+                       e(:, c), b, v1, v2, v3, p%limiter, work)
+      end do
+    end do
+    !$omp end parallel
+  end subroutine kick
+
+  subroutine kick_cell(f, n1, n2, n3, dim, s, e, b, v1, v2, v3, limiter, work)
+    integer, intent(in) :: n1, n2, n3, dim, limiter
+    real(dp), intent(inout) :: f(n1, n2, n3), work(*)
+    real(dp), intent(in) :: s, e(3), b(3), v1(n1), v2(n2), v3(n3)
+    real(dp) :: d(n1)
+    integer :: j2, j3
+    select case (dim)
+    case (1)
+      do j3 = 1, n3
+        do j2 = 1, n2
+          call advect_line(f(1, j2, j3), n1, s*(e(1) + v2(j2)*b(3) - v3(j3)*b(2)), limiter)
+        end do
+      end do
+    case (2)
+      do j3 = 1, n3
+        d = s*(e(2) + v3(j3)*b(1) - v1*b(3))
+        call advect_block(f(1, 1, j3), n1, n1, n2, d, limiter, work)
+      end do
+    case (3)
+      do j2 = 1, n2
+        d = s*(e(3) + v1*b(2) - v2(j2)*b(1))
+        call advect_block(f(1, j2, 1), n1*n2, n1, n3, d, limiter, work)
+      end do
+    end select
+  end subroutine kick_cell
+
+  ! ---- moments -------------------------------------------------------
+
+  !> Per cell: density (1), flux (2:4), <v_i v_i> times density (5:7) and the integral of f^2 (8).
+  subroutine moments(p, a)
+    type(plasma_t), intent(in) :: p
+    real(dp), intent(out) :: a(:, :)
+    integer :: c, iv
+    real(dp) :: g, s0, s1, s2, s3, s4, s5, s6, s7
+    if (size(a, 1) == 1) then
+      !$omp parallel do private(iv, s0) schedule(static)
+      do c = 1, size(p%f, 2)
+        s0 = 0
+        !$omp simd reduction(+:s0)
+        do iv = 1, p%nv
+          s0 = s0 + p%f(iv, c)
+        end do
+        a(1, c) = s0*p%dvol
+      end do
+      return
+    end if
+    !$omp parallel do private(iv, g, s0, s1, s2, s3, s4, s5, s6, s7) schedule(static)
+    do c = 1, size(p%f, 2)
+      s0 = 0; s1 = 0; s2 = 0; s3 = 0; s4 = 0; s5 = 0; s6 = 0; s7 = 0
+      !$omp simd reduction(+:s0, s1, s2, s3, s4, s5, s6, s7) private(g)
+      do iv = 1, p%nv
+        g = p%f(iv, c)
+        s0 = s0 + g
+        s1 = s1 + g*p%v(iv, 1)
+        s2 = s2 + g*p%v(iv, 2)
+        s3 = s3 + g*p%v(iv, 3)
+        s4 = s4 + g*p%v(iv, 1)**2
+        s5 = s5 + g*p%v(iv, 2)**2
+        s6 = s6 + g*p%v(iv, 3)**2
+        s7 = s7 + g*g
+      end do
+      a(:, c) = [s0, s1, s2, s3, s4, s5, s6, s7]*p%dvol
+    end do
+  end subroutine moments
+
+end module nagi_kinetic

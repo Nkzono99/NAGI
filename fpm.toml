@@ -1,0 +1,30 @@
+name = "nagi"
+version = "0.1.0"
+license = "Apache-2.0"
+author = "NAGI developers"
+copyright = "Copyright 2026, NAGI developers"
+description = "Noise-free Advection Grid Integrator: a parallel Vlasov-Poisson solver"
+
+[build]
+auto-executables = false
+auto-tests = false
+auto-examples = false
+external-modules = ["mpi"]
+
+[fortran]
+implicit-typing = false
+implicit-external = false
+source-form = "free"
+
+[dependencies]
+toml-f = { git = "https://github.com/toml-f/toml-f", tag = "v0.4.2" }
+
+[[executable]]
+name = "nagi-sim"
+source-dir = "app"
+main = "nagi_sim.f90"
+
+[[test]]
+name = "test-advect"
+source-dir = "test"
+main = "test_advect.f90"

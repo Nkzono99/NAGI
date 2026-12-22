@@ -1,0 +1,40 @@
+# Landau damping of a Langmuir wave, k = 0.5 / Debye length.
+# Lengths are Debye lengths, times 1/omega_pe, speeds the electron thermal speed.
+[run]
+title = "Landau damping, k = 0.5"
+dt = 0.1
+end_time = 40
+
+[grid]
+cells = [64]
+lower = [0.0]
+upper = [12.566370614359172]
+
+[boundary]
+x1 = "periodic"
+
+[[species]]
+name = "electron"
+charge = -1
+mass = 1
+cells = [128]
+lower = [-6]
+upper = [6]
+
+[[species.maxwellian]]
+density = 1
+temperature = 1
+
+[[species.perturbation]]
+amplitude = 0.01
+mode = [1]
+
+[output]
+history_every = 1
+fields_every = 10
+checkpoint_every = 200
+
+[[output.phase]]
+species = "electron"
+axes = ["x1", "v1"]
+every = 50
