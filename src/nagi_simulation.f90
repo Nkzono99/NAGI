@@ -471,6 +471,7 @@ contains
         end do
       end associate
     end do
+    total = 0                              ! stays so on every rank but 0
     call MPI_Reduce(mine, total, size(mine), MPI_DOUBLE_PRECISION, MPI_SUM, 0, sim%dom%comm, ierr)
     volt(1, :) = total(2, :)/max(total(1, :), tiny(1.0_dp))
     volt(2, :) = total(3, :)
