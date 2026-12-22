@@ -1,0 +1,57 @@
+# NAGI
+
+**Noise-free Advection Grid Integrator** — 静電 Vlasov–Poisson 方程式を格子で解く並列シミュレーターです。
+粒子を使わないので統計雑音がなく、分布の薄い裾、ゆっくり育つ不安定、弱い電位の構造をそのまま追えます。
+名前は凪（なぎ）から取りました。
+
+- **次元:** 空間 1〜3 次元 × 速度 1〜3 次元を 1 つのプログラムで
+- **移流:** 保存形の semi-Lagrangian 法（空間 5 次）。単調性と正値性を保ち、時間刻みに CFL の上限が無い
+- **磁場:** 一様な静磁場。軸に沿うときは厳密な回転
+- **境界:** 周期、プラズマの溜め（Maxwell 分布の流入）、吸収、反射。電位・電場の指定、浮遊する壁
+- **物体:** 箱・球・円柱・マスクで置く絶縁体（電荷は落ちた面に残る）、電位を決めた導体、浮遊導体。光の向きと影を考えた電子放出
+- **並列:** 空間は MPI、rank の中は OpenMP。checkpoint は別の rank 数でも再開できる
+- **周辺:** `.npy` と CSV の出力、Python の読み込みと図、[runops](https://github.com/Nkzono99/runops) の adapter
+
+衝突、電流が作る磁場、二次電子放出は入っていません。
+
+![光の当たる浮遊導体の円柱に左からプラズマが流れる計算。左から電位、電子の密度、イオンの密度。](docs/assets/probe.png)
+
+左からプラズマが流れ、同じ向きの光で電子を放つ導体の円柱（2D2V、雛形 `probe_2d2v` の出力）。長さの単位はデバイ長です。
+円柱は電子温度の約 −1.06 倍の電位に落ち着き、下流にイオンの薄い後流ができます。
+
+## インストール
+
+MPI の Fortran コンパイラ（Intel `mpiifx` で確認）と [fpm](https://fpm.fortran-lang.org/) が要ります。
+
+```bash
+scripts/build.sh                                  # build/release/bin/nagi-sim
+PREFIX=$HOME/.local scripts/build.sh install      # PREFIX/bin/nagi-sim
+pip install .                                     # Python の nagi（読み込み、図、adapter）
+```
+
+コンパイラは `FC`、CPU の種類は `ARCH`（既定 `CORE-AVX512`）で変えます。
+
+## 使い方
+
+```bash
+nagi init landau_1d1v                    # 雛形を書く（ほかに sheath_1d1v、probe_2d2v）
+nagi-sim landau_1d1v.toml --check        # 入力を確かめ、必要なメモリを見る
+nagi-sim landau_1d1v.toml                # 計算する
+nagi info output                         # 状態と保存則
+nagi plot output                         # 図
+```
+
+並列では `OMP_NUM_THREADS=8 mpiexec -n 4 nagi-sim input.toml` のように起動します。rank どうしが同じコアを共有すると
+100 倍以上遅くなるので、コアの割り当て（Intel MPI では `I_MPI_PIN_DOMAIN=omp`）を確かめてください。
+途中で止まった計算は `nagi-sim input.toml --resume` で続きから進みます。
+
+## 文書
+
+- [入力ファイルの全項目](docs/input.md)
+- [出力と Python での読み方](docs/output.md)
+- [方程式と解法](docs/numerics.md)
+- [検証と速さ](docs/verification.md)
+
+## ライセンス
+
+Apache-2.0

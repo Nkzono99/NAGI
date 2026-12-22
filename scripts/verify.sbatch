@@ -14,11 +14,14 @@ set -euo pipefail
 
 # Every test starts its own ranks on this node, so the ranks do not go through Slurm.
 unset I_MPI_PMI_LIBRARY
-export I_MPI_PIN=0 OMP_PROC_BIND=false
-export NAGI_MPIRUN="mpiexec.hydra -bootstrap fork -n {n}"
+export OMP_PROC_BIND=false I_MPI_PIN_DOMAIN=omp
+export NAGI_MPIRUN="taskset -c {cores} mpiexec.hydra -bootstrap fork -n {n}"
 
-fortran=$(ls -t build/*/test/test-advect | head -1)
-"$fortran"
+profile=${PROFILE:-release} # PROFILE=debug tests the build with run-time checks
+export NAGI_SIM=$PWD/build/$profile/bin/nagi-sim
+"build/$profile/bin/test-advect"
+failed=0
 # Tests with several ranks go last and few at a time: ranks spin while they wait.
-.venv/bin/python -m pytest -q -n 14 --durations=5 -m "not mpi" "$@"
-.venv/bin/python -m pytest -q -n 4 --durations=5 -m mpi "$@"
+.venv/bin/python -m pytest -q -n 14 --durations=5 -m "not mpi" "$@" || failed=1
+.venv/bin/python -m pytest -q -n 4 --durations=5 -m mpi "$@" || failed=1
+exit $failed

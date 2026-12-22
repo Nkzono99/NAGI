@@ -49,6 +49,11 @@ class Adapter:
     def build_command(self, runtime: Any, run_dir: Path) -> list[str]:
         """``nagi-sim input/nagi.toml``; runops puts the MPI launcher in front."""
         executable = str(runtime.executable)
+        if Path(executable).name == "nagi":
+            raise ValueError(
+                "[simulators.nagi] executable is the Python command `nagi`; set resolver_mode = "
+                '"local_executable" and executable = "/path/to/nagi-sim"'
+            )
         return [executable if executable not in ("", ".") else "nagi-sim", INPUT]
 
     def detect_status(self, run_dir: Path) -> str:

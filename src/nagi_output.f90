@@ -24,6 +24,7 @@ module nagi_output
   type :: table_t
     character(PATH_LEN) :: path = ''
     integer :: unit = -1
+    integer :: rows = 0                    ! kept from an earlier run
   end type table_t
 
   interface num
@@ -242,6 +243,7 @@ contains
       write (t%unit, '(a)') trim(kept(i))
     end do
     flush (t%unit)
+    t%rows = n
   end subroutine open_table
 
   subroutine add_row(t, row)

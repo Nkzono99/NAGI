@@ -121,7 +121,7 @@ contains
     if (.not. there) call input_error('cannot open '//trim(path))
     call toml_load(top, path, error=error)
     if (allocated(error)) call input_error(new_line('a')//error%message)
-    call only(top, '', [character(12) :: 'run', 'grid', 'boundary', 'external', 'species', 'body', 'emission', &
+    call only(top, '', [character(24) :: 'run', 'grid', 'boundary', 'external', 'species', 'body', 'emission', &
                         'background', 'poisson', 'output'])
     call read_run(top, cfg)
     call read_grid(top, cfg)
@@ -142,7 +142,7 @@ contains
     character(:), allocatable :: s
     real(dp) :: end_time
     call need_table(top, 'run', t)
-    call only(t, 'run', [character(12) :: 'title', 'units', 'dt', 'steps', 'end_time', 'limiter', 'walltime', &
+    call only(t, 'run', [character(24) :: 'title', 'units', 'dt', 'steps', 'end_time', 'limiter', 'walltime', &
                          'resume_from'])
     cfg%title = text(t, 'run', 'title', '')
     s = text(t, 'run', 'units', 'normalized')
@@ -184,7 +184,7 @@ contains
     type(toml_table), pointer :: t
     integer :: n, m
     call need_table(top, 'grid', t)
-    call only(t, 'grid', [character(12) :: 'cells', 'lower', 'upper', 'ranks'])
+    call only(t, 'grid', [character(24) :: 'cells', 'lower', 'upper', 'ranks'])
     call whole_list(t, 'grid', 'cells', cfg%cells, n)
     cfg%ndim = n
     call number_list(t, 'grid', 'lower', cfg%lower, m)
@@ -209,7 +209,7 @@ contains
     character(8) :: name
     integer :: d, side
     call need_table(top, 'boundary', t)
-    call only(t, 'boundary', [character(12) :: 'x1', 'x2', 'x3', 'x1_lower', 'x1_upper', 'x2_lower', 'x2_upper', &
+    call only(t, 'boundary', [character(24) :: 'x1', 'x2', 'x3', 'x1_lower', 'x1_upper', 'x2_lower', 'x2_upper', &
                               'x3_lower', 'x3_upper'])
     do d = 1, 3
       name = 'x'//itoa(d)
@@ -231,7 +231,7 @@ contains
         where = 'boundary.'//trim(name)
         call get_value(t, trim(name), f, requested=.false.)
         if (.not. associated(f)) call input_error('missing '//where//' (or boundary.x'//itoa(d)//' = "periodic")')
-        call only(f, where, [character(12) :: 'particles', 'field', 'value'])
+        call only(f, where, [character(24) :: 'particles', 'field', 'value'])
         s = text(f, where, 'particles')
         select case (s)
         case ('reservoir'); cfg%face(side, d)%particles = P_RESERVOIR
@@ -279,7 +279,7 @@ contains
           if (cfg%species(j)%name == s%name) call input_error('two species are named '//trim(s%name))
         end do
         where = 'species '//trim(s%name)
-        call only(t, where, [character(12) :: 'name', 'charge', 'mass', 'cells', 'lower', 'upper', 'empty', &
+        call only(t, where, [character(24) :: 'name', 'charge', 'mass', 'cells', 'lower', 'upper', 'empty', &
                              'maxwellian', 'perturbation'])
         s%q = number(t, where, 'charge')*cfg%units%e
         s%m = number(t, where, 'mass')*cfg%units%me
@@ -301,7 +301,7 @@ contains
         allocate (s%maxwellian(k))
         do j = 1, k
           call get_value(sub, j, c)
-          call only(c, where//' maxwellian', [character(12) :: 'density', 'drift', 'temperature'])
+          call only(c, where//' maxwellian', [character(24) :: 'density', 'drift', 'temperature'])
           s%maxwellian(j)%density = number(c, where//' maxwellian', 'density')
           if (c%has_key('drift')) then
             call number_list(c, where//' maxwellian', 'drift', s%maxwellian(j)%drift, m)
@@ -323,7 +323,7 @@ contains
         allocate (s%perturbation(k))
         do j = 1, k
           call get_value(sub, j, c)
-          call only(c, where//' perturbation', [character(12) :: 'amplitude', 'mode', 'phase'])
+          call only(c, where//' perturbation', [character(24) :: 'amplitude', 'mode', 'phase'])
           s%perturbation(j)%amplitude = number(c, where//' perturbation', 'amplitude')
           s%perturbation(j)%phase = number(c, where//' perturbation', 'phase', 0.0_dp)
           call whole_list(c, where//' perturbation', 'mode', s%perturbation(j)%mode, m)
@@ -349,7 +349,7 @@ contains
     integer :: m, d
     call get_value(top, 'external', t, requested=.false.)
     if (associated(t)) then
-      call only(t, 'external', [character(12) :: 'e', 'b'])
+      call only(t, 'external', [character(24) :: 'e', 'b'])
       if (t%has_key('e')) then
         call number_list(t, 'external', 'e', cfg%e0, m)
         if (m /= 3) call input_error('external.e must have 3 values')
@@ -368,12 +368,12 @@ contains
     end if
     call get_value(top, 'background', t, requested=.false.)
     if (associated(t)) then
-      call only(t, 'background', [character(12) :: 'charge_density'])
+      call only(t, 'background', [character(24) :: 'charge_density'])
       cfg%background = number(t, 'background', 'charge_density')*cfg%units%e
     end if
     call get_value(top, 'poisson', t, requested=.false.)
     if (associated(t)) then
-      call only(t, 'poisson', [character(14) :: 'tolerance', 'max_iterations'])
+      call only(t, 'poisson', [character(24) :: 'tolerance', 'max_iterations'])
       cfg%tolerance = number(t, 'poisson', 'tolerance', cfg%tolerance)
       cfg%max_iterations = whole(t, 'poisson', 'max_iterations', cfg%max_iterations)
     end if
@@ -400,7 +400,7 @@ contains
         do j = 1, i - 1
           if (cfg%body(j)%name == b%name) call input_error('two bodies are named '//trim(b%name))
         end do
-        call only(t, where, [character(12) :: 'name', 'shape', 'lower', 'upper', 'center', 'radius', 'axis', 'file', &
+        call only(t, where, [character(24) :: 'name', 'shape', 'lower', 'upper', 'center', 'radius', 'axis', 'file', &
                              'material', 'permittivity', 'potential'])
         b%shape = text(t, where, 'shape')
         select case (b%shape)
@@ -464,7 +464,7 @@ contains
       call get_value(list, i, t)
       where = 'emission'//itoa(i)
       associate (e => cfg%emission(i))
-        call only(t, where, [character(12) :: 'surface', 'species', 'flux', 'temperature', 'direction'])
+        call only(t, where, [character(24) :: 'surface', 'species', 'flux', 'temperature', 'direction'])
         s = text(t, where, 'surface')
         e%surface = face_index(s)
         do j = 1, size(cfg%body)
@@ -508,7 +508,7 @@ contains
     n = 0
     call get_value(top, 'output', t, requested=.false.)
     if (associated(t)) then
-      call only(t, 'output', [character(18) :: 'directory', 'history_every', 'fields_every', 'distribution_every', &
+      call only(t, 'output', [character(24) :: 'directory', 'history_every', 'fields_every', 'distribution_every', &
                               'checkpoint_every', 'phase'])
       cfg%output = text(t, 'output', 'directory', 'output')
       cfg%history_every = whole(t, 'output', 'history_every', 1)
@@ -526,7 +526,7 @@ contains
     do i = 1, n
       call get_value(list, i, p)
       where = 'output.phase'//itoa(i)
-      call only(p, where, [character(12) :: 'name', 'species', 'axes', 'every'])
+      call only(p, where, [character(24) :: 'name', 'species', 'axes', 'every'])
       s = text(p, where, 'species')
       do j = 1, size(cfg%species)
         if (cfg%species(j)%name == s) cfg%phase(i)%species = j
@@ -538,7 +538,7 @@ contains
       if (.not. associated(axes)) call input_error(where//': missing axes')
       do j = 1, toml_len(axes)
         call get_value(axes, j, s)
-        k = findloc(axis, s, dim=1)
+        k = first_true(axis == s)
         if (k == 0) call input_error(where//': axes are named x1 x2 x3 v1 v2 v3')
         if ((k <= 3 .and. k > cfg%vdim) .or. (k > 3 .and. k - 3 > cfg%ndim)) &
           call input_error(where//': the grid does not resolve '//s)

@@ -13,7 +13,7 @@ external-modules = ["mpi"]
 
 [fortran]
 implicit-typing = false
-implicit-external = false
+implicit-external = true # GNU Fortran: the mpi module has no interface for calls with a choice buffer
 source-form = "free"
 
 [dependencies]

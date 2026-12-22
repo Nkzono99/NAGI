@@ -1,7 +1,9 @@
 """Run nagi-sim on small problems.
 
-NAGI_SIM names the executable (default: the newest build/*/app/nagi-sim). Tests marked ``mpi`` start
-several ranks with NAGI_MPIRUN, e.g. "srun -n {n}" or "mpiexec -n {n}", and are skipped without it.
+NAGI_SIM names the executable (default: build/release/bin/nagi-sim). Tests marked ``mpi`` start
+several ranks with NAGI_MPIRUN, e.g. "mpiexec -n {n}", and are skipped without it. Ranks spin while they
+wait, so simulations side by side must not share cores: "taskset -c {cores} mpiexec -n {n}" gives each
+pytest worker its own.
 """
 
 import os
@@ -18,10 +20,24 @@ ROOT = Path(__file__).resolve().parents[1]
 def executable() -> str:
     if os.environ.get("NAGI_SIM"):
         return os.environ["NAGI_SIM"]
-    builds = sorted(ROOT.glob("build/*/app/nagi-sim"), key=lambda p: p.stat().st_mtime)
-    if not builds:
+    built = ROOT / "build/release/bin/nagi-sim"
+    if not built.is_file():
         pytest.exit("build nagi-sim first (scripts/build.sh), or set NAGI_SIM", 2)
-    return str(builds[-1])
+    return str(built)
+
+
+def cores(n: int) -> str:
+    """``n`` physical cores that belong to this pytest worker, as a list for taskset."""
+    mine, seen = [], set()
+    for cpu in sorted(os.sched_getaffinity(0)):
+        siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text()
+        if siblings not in seen:
+            seen.add(siblings)
+            mine.append(cpu)
+    worker = int(os.environ.get("PYTEST_XDIST_WORKER", "gw0")[2:])
+    workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
+    first = worker * max(1, len(mine) // workers)
+    return ",".join(str(mine[(first + i) % len(mine)]) for i in range(min(n, len(mine))))
 
 
 def toml(value) -> str:
@@ -53,7 +69,7 @@ def dump(config: dict) -> str:
 def simulate(tmp_path):
     count = 0
 
-    def go(config, *, ranks=1, threads=2, args=(), where=None, ok=True):
+    def go(config, *, ranks=1, threads=2, args=(), where=None, ok=True, reads=True):
         nonlocal count
         count += 1
         directory = where or tmp_path / f"run{count}"
@@ -66,7 +82,7 @@ def simulate(tmp_path):
             if not launcher:
                 pytest.skip("NAGI_MPIRUN is not set")
         if launcher:
-            command = shlex.split(launcher.format(n=ranks))
+            command = shlex.split(launcher.format(n=ranks, cores=cores(ranks * threads)))
         else:
             env.pop("I_MPI_PMI_LIBRARY", None)  # a lone rank outside a Slurm step
         done = subprocess.run(
@@ -81,7 +97,7 @@ def simulate(tmp_path):
             assert done.returncode != 0
             return done.stderr
         assert done.returncode == 0, done.stdout + done.stderr
-        return Run(directory)
+        return Run(directory) if reads else None
 
     return go
 

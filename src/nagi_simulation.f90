@@ -279,9 +279,9 @@ contains
 
   subroutine open_output(sim)
     type(simulation_t), intent(inout) :: sim
-    character(:), allocatable :: head, dir
+    character(:), allocatable :: head, dir, n
     character(NAME_LEN), allocatable :: names(:)
-    integer :: s, i, last, keep, unit
+    integer :: s, i, last, unit
     integer, allocatable :: shape(:)
     dir = trim(sim%cfg%output)
     allocate (sim%fields(0), sim%phase(size(sim%cfg%phase)), sim%phase_steps(size(sim%cfg%phase)))
@@ -295,29 +295,27 @@ contains
     close (unit)
     head = 'step,time,field_energy,kinetic_energy,phi_min,phi_max,poisson_iterations'
     do s = 1, size(sim%plasma)
-      associate (n => trim(sim%plasma(s)%cfg%name))
-        head = head//',number_'//n//',p1_'//n//',p2_'//n//',p3_'//n//',kinetic_'//n//',l2_'//n//',lost_'//n
-      end associate
+      n = trim(sim%plasma(s)%cfg%name)
+      head = head//',number_'//n//',p1_'//n//',p2_'//n//',p3_'//n//',kinetic_'//n//',l2_'//n//',lost_'//n
     end do
     call open_table(sim%history, dir//'/history.csv', head, last)
     call open_table(sim%fluxes, dir//'/fluxes.csv', 'step,time,surface,species,absorbed,emitted', last)
     call open_table(sim%surfaces, dir//'/surfaces.csv', 'step,time,surface,potential,charge', last)
     if (sim%cfg%fields_every > 0) then
       call open_table(sim%steps, dir//'/fields/steps.csv', 'step,time', last)
-      keep = count_rows(dir//'/fields/steps.csv')
       deallocate (sim%fields)
       allocate (sim%fields(size(names)))
       do i = 1, size(names)
-        call open_series(sim%fields(i), dir//'/fields/'//trim(names(i))//'.npy', sim%dom%nglob(1:sim%dom%ndim), keep)
+        call open_series(sim%fields(i), dir//'/fields/'//trim(names(i))//'.npy', sim%dom%nglob(1:sim%dom%ndim), &
+                         sim%steps%rows)
       end do
     end if
     if (size(sim%phase) > 0) call make_directory(dir//'/phase')
     do i = 1, size(sim%phase)
       associate (ph => sim%cfg%phase(i))
         call open_table(sim%phase_steps(i), dir//'/phase/'//trim(ph%name)//'.csv', 'step,time', last)
-        keep = count_rows(dir//'/phase/'//trim(ph%name)//'.csv')
         shape = phase_shape(sim, i)
-        call open_series(sim%phase(i), dir//'/phase/'//trim(ph%name)//'.npy', shape, keep)
+        call open_series(sim%phase(i), dir//'/phase/'//trim(ph%name)//'.npy', shape, sim%phase_steps(i)%rows)
       end associate
     end do
     if (sim%cfg%distribution_every > 0) call make_directory(dir//'/distribution')
@@ -331,20 +329,6 @@ contains
     h = achar(147)//'NUMPY'//achar(1)//achar(0)//achar(118)//achar(0)//d
     h(128:128) = new_line('a')
   end function solid_header
-
-  integer function count_rows(path)
-    character(*), intent(in) :: path
-    integer :: unit, stat
-    character(8) :: line
-    count_rows = -1
-    open (newunit=unit, file=path, status='old', action='read')
-    do
-      read (unit, '(a)', iostat=stat) line
-      if (stat /= 0) exit
-      count_rows = count_rows + 1
-    end do
-    close (unit)
-  end function count_rows
 
   subroutine copy_text(from, to)
     character(*), intent(in) :: from, to
@@ -491,7 +475,8 @@ contains
     volt(1, :) = total(2, :)/max(total(1, :), tiny(1.0_dp))
     volt(2, :) = total(3, :)
     do s = 1, size(sim%cfg%body)
-      if (sim%cfg%body(s)%material == M_CONDUCTOR) volt(:, 6 + s) = [sim%ps%v(s), sim%q_body(s)]
+      if (sim%cfg%body(s)%material == M_CONDUCTOR) &
+        volt(:, 6 + s) = [sim%ps%v(s), charge_on(sim%ps, sim%dom, s, sim%ps%v(s), sim%ps%phi)]
     end do
   end subroutine surface_state
 

@@ -11,7 +11,7 @@ module nagi_poisson
   use nagi_domain
   implicit none
   private
-  public :: poisson_t, face_array_t, init_poisson, solve_field, keeps_charge
+  public :: poisson_t, face_array_t, init_poisson, solve_field, keeps_charge, charge_on
 
   !> What lies across a face of a cell.
   integer, parameter :: PLAIN = 0, INTERFACE_ = 1, CONDUCTOR = 2, POTENTIAL = 3, FIELD = 4, FLOATING = 5
@@ -346,7 +346,12 @@ contains
     type(poisson_t), intent(inout) :: ps
     type(domain_t), intent(in) :: dom
     real(dp), intent(inout) :: b(:), x(:)
-    if (ps%singular) call remove_mean(ps, dom, b)
+    if (ps%singular) then
+      ! Twice: the first pass leaves the rounding error of the net charge, which no iteration can reduce
+      ! and which may exceed the tolerance when the charge varies little about its mean.
+      call remove_mean(ps, dom, b)
+      call remove_mean(ps, dom, b)
+    end if
     if (dom%ndim == 1) then
       call solve_line(ps, dom, b, x)
       ps%iterations = 0
@@ -393,7 +398,7 @@ contains
     if (ps%singular) then
       a(:, 1) = [0.0_dp, 1.0_dp, 0.0_dp, 0.0_dp]
     else if (dom%periodic(1)) then
-      k = findloc(a(1, :) == 0 .and. a(3, :) == 0, .true., dim=1)
+      k = first_true(a(1, :) == 0 .and. a(3, :) == 0)
     end if
     jp = k
     w(jp) = a(3, jp)/a(2, jp)

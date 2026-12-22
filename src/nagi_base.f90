@@ -5,7 +5,7 @@ module nagi_base
   implicit none
   private
   public :: dp, sp, i8, i1, NAME_LEN, PATH_LEN, output_unit, error_unit
-  public :: fatal, input_error, wall_time, itoa, make_directory
+  public :: fatal, input_error, wall_time, itoa, make_directory, first_true
 
   integer, parameter :: dp = real64, sp = real32, i8 = int64, i1 = int8
   integer, parameter :: NAME_LEN = 32, PATH_LEN = 1024
@@ -60,6 +60,15 @@ contains
     write (b, '(i0)') i
     s = trim(b)
   end function itoa_i8
+
+  !> Index of the first true element, 0 if there is none (findloc is missing before GCC 9).
+  pure integer function first_true(mask) result(k)
+    logical, intent(in) :: mask(:)
+    do k = 1, size(mask)
+      if (mask(k)) return
+    end do
+    k = 0
+  end function first_true
 
   !> mkdir -p. An existing directory is not an error.
   subroutine make_directory(path)

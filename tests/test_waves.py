@@ -83,3 +83,28 @@ def test_reflecting_walls_match_a_mirror_symmetric_periodic_box(simulate):
     b = run(dict(x1_lower=wall, x1_upper=wall)).history
     assert np.allclose(a["field_energy"], b["field_energy"], rtol=1e-9, atol=1e-14)
     assert np.allclose(a["kinetic_energy"], b["kinetic_energy"], rtol=1e-11)
+
+
+def test_background_replaces_heavy_ions(simulate):
+    """Electrons over [background] and electrons over ions too heavy to move are the same plasma, here
+    between two walls at a given potential, where nothing neutralises the charge by itself."""
+
+    def run(**more):
+        s = electrons(1, 64, perturbation=[dict(amplitude=0.05, mode=[1])])
+        ends = dict(particles="reservoir", field="potential")
+        return simulate(
+            dict(
+                run=dict(dt=0.1, steps=30),
+                grid=dict(cells=[32], lower=[0], upper=[L]),
+                boundary=dict(x1_lower=ends, x1_upper=ends),
+                output=dict(fields_every=10),
+                species=[s, *more.pop("ions", [])],
+            )
+            | more
+        )
+
+    heavy = dict(name="i", charge=1, mass=1e12, cells=[16], lower=[-8e-6], upper=[8e-6])
+    a = run(background=dict(charge_density=1.0))
+    b = run(ions=[heavy | dict(maxwellian=[dict(density=1, temperature=1)])])
+    assert abs(a.field("phi")).max() > 0.01
+    assert np.allclose(a.field("phi"), b.field("phi"), atol=1e-4)

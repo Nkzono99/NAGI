@@ -11,7 +11,7 @@
 #   sbatch bench/scaling.sbatch [EXECUTABLE]
 set -euo pipefail
 unset I_MPI_PMI_LIBRARY
-exe=${1:-$(ls -t build/*/app/nagi-sim | head -1)}
+exe=${1:-build/release/bin/nagi-sim}
 exe=$(realpath "$exe")
 dir=$PWD/logs/bench.$SLURM_JOB_ID
 .venv/bin/python bench/make_case.py "$dir"

@@ -501,7 +501,7 @@ contains
       plan%dim(1:3) = [1, 2, 3]
       plan%tau(1:3) = dt
     else if (count(b /= 0) == 1) then
-      axis = findloc(b /= 0, .true., dim=1)
+      axis = first_true(b /= 0)
       w = s%q*b(axis)/s%m
       if (abs(w*dt) >= 0.5_dp*acos(-1.0_dp)) call input_error('species '//trim(s%name)// &
           ' turns by more than 90 degrees in one step; use a smaller dt')

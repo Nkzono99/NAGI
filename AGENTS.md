@@ -1,0 +1,27 @@
+# NAGI の開発
+
+静電 Vlasov–Poisson の並列シミュレーター。Fortran の本体（`src/`、`app/`）と Python の周辺（`python/nagi/`）からなる。
+解いている式と解法は `docs/numerics.md`、入力は `docs/input.md`。
+
+## 作り方と確かめ方
+
+- build は `scripts/build.sh build`（`PROFILE=debug` で実行時検査つき）。実行ファイルは `build/PROFILE/bin/` に入る。
+- テストは `sbatch scripts/verify.sbatch`（1 node で約 1 分）。`PROFILE=debug` も通す。pytest の引数を後ろに書ける。
+  rank が 1 つのテストだけなら login node でも動く（`unset I_MPI_PMI_LIBRARY`、`pytest -m "not mpi" tests/test_X.py`）。
+- 速さは `sbatch bench/scaling.sbatch`。移流（`nagi_advect`、`nagi_kinetic`）を変えたら前後を比べ、`docs/verification.md` の表を直す。
+- Python は `ruff format` と `ruff check` を通す。
+
+## 決まりごと
+
+- **分布は `f(速度, セル)`。** 速度が連続し、v1 が最も速く変わる。解かない次元はセル 1 個・幅 1。
+- **総和は線ごとに順を決めて足す。** thread の数で結果が変わらないことをテストが確かめている。OpenMP の reduction で実数を足さない。
+- **rank どうしが境界を共有する面の電荷は `sync_faces` で合わせる。**
+- **入力の key を足すときは**、`nagi_config` の `only(...)` の一覧、`docs/input.md`、雛形、テストを一緒に直す。知らない key で止まるのは
+  意図した動作である。
+- **checkpoint の中身を変えたら版を上げる。** 2 つの置き場に交互に書き、`state.txt` を最後に書くのは、書く途中で止まっても前のものを残すため。
+- `associate` に文字列の式を書かない（GCC 8 で壊れる）。`findloc` は使わず `first_true` を使う。
+
+## モジュール
+
+`nagi_base`（種別、エラー）→ `nagi_advect`（1 次元の移流）→ `nagi_config`（入力）→ `nagi_domain`（分割、物体、壁）→
+`nagi_kinetic`（空間・速度の移流、放出、モーメント）、`nagi_poisson`（電場）→ `nagi_output` → `nagi_simulation`（時間の進行、checkpoint）。

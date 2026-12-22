@@ -49,12 +49,14 @@ def scene(steps=30, material="conductor", **run):
 
 @pytest.mark.parametrize("material", ["conductor", "insulator"])
 def test_charge_budget(simulate, material):
+    """The charge of a conductor comes from the field on its surface, that of an insulator from its
+    faces. Both must be what the body collected; a conductor held at a potential has a supply instead."""
     r = simulate(scene(material=material))
-    for name in ("probe", "wire"):
-        s = r.surfaces[name]
-        net = s.emitted["e"] - s.absorbed["e"] + s.absorbed["i"] - s.emitted["i"]
-        assert np.allclose(s.charge, net, atol=1e-12)
-    assert r.surfaces["probe"].charge[-1] != 0
+    s = r.surfaces["probe"]
+    net = s.emitted["e"] - s.absorbed["e"] + s.absorbed["i"] - s.emitted["i"]
+    assert np.allclose(s.charge, net, atol=1e-12)
+    assert abs(s.charge[-1]) > 1
+    assert np.all(r.surfaces["wire"].potential == -1)
     for s in "ei":
         assert abs(r.history[f"lost_{s}"]).max() < 2e-4 * r.history[f"number_{s}"][0]
     assert np.all(np.asarray(r.field("n_e")) >= 0)
