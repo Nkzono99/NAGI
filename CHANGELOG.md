@@ -12,5 +12,6 @@ First version.
   that lands on neighbouring steps.
 - Conjugate gradients with a multigrid preconditioner for the field in two and three dimensions.
 - Advection kernels written with AVX-512 instructions, and in Fortran for other CPUs.
-- MPI over space and OpenMP inside a rank; checkpoints that restart on another number of ranks.
+- MPI over space and OpenMP inside a rank, which works on the lines that have arrived while others travel;
+  checkpoints that restart on another number of ranks.
 - `.npy` and CSV output, the `nagi` Python package (reader, plots, templates) and a runops adapter.

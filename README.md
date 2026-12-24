@@ -30,7 +30,7 @@ pip install .                                     # Python の nagi（読み込�
 ```
 
 最適化の設定は、コンパイラと build する機械の CPU に合わせて選びます。AVX-512 のある CPU では、移流を手書きの AVX-512 の核で解き、
-無い CPU では Fortran の核で解きます。Intel の ifx がいちばん速く（[比較](docs/verification.md#コンパイラ)）、あればそれを使います。
+無い CPU では Fortran の核で解きます。Intel の ifx があればそれを使います。GNU でも速さの差は 1 割以内です（[比較](docs/verification.md#コンパイラ)）。
 コンパイラは `FC` と `CC`、CPU の種類は `ARCH`（Intel では `-x`、GNU では `-march` の値）で変えられます。
 計算する機械の CPU が build する機械と違うときは、`ARCH` を計算する機械に合わせてください。
 
@@ -48,7 +48,7 @@ nagi plot output                 # 図
 100 倍以上遅くなるので、コアの割り当てを確かめてください。Intel MPI では `I_MPI_PIN_DOMAIN` に rank あたりの論理 CPU の数を渡します。
 ハイパースレッドが 2 本ある機械で 8 コアずつなら `I_MPI_PIN_DOMAIN=16:compact` です（`omp` と書くと 4 コアに 8 thread が載ります）。
 1 コアに 2 thread を置く（この例では `OMP_NUM_THREADS=16 OMP_PLACES=threads`）と、Intel Xeon Max 9480 では 1 割速くなりました。
-rank あたり 2〜16 thread なら速さの差は 1 割以内で、1 thread と 32 thread は 1〜2 割遅くなりました（32 コア）。
+rank あたり 2〜8 コアが速く、16 コアと 32 コアでは 8 コアより 2〜4 割遅くなりました（32 コアを使ったとき）。
 途中で止まった計算は `nagi-sim nagi.toml --resume` で続きから進みます。
 
 ## 文書
