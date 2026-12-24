@@ -144,7 +144,8 @@ contains
     type(config_t), intent(in) :: cfg
     type(domain_t), intent(in) :: dom
     integer :: k, e, d, w, side, nw
-    real(dp) :: cosine
+    real(dp) :: cosine, share, n(3)
+    logical :: curved
     allocate (p%source(count(cfg%emission%species == is)))
     k = 0
     do e = 1, size(cfg%emission)
@@ -161,13 +162,17 @@ contains
         associate (wall => dom%walls(d))
           do w = 1, wall%n
             if (wall%surface(w) /= cfg%emission(e)%surface) cycle
+            call surface_normal(dom, cfg, d, w, n, curved)
+            ! A face normal to d stands for the fraction n_d**2 of the smooth area behind it, which
+            ! is n_d times its own area: summed over the staircase this gives the smooth surface.
+            share = max(n(d)*wall%normal(w), 0.0_dp)
             cosine = 1
             if (cfg%emission(e)%directional) then
-              cosine = -cfg%emission(e)%direction(d)*wall%normal(w)
+              cosine = -dot_product(cfg%emission(e)%direction, n)
               if (cosine <= 0) cycle
-              if (shadowed(dom, d, w, cfg%emission(e)%direction)) cycle
+              if (shadowed(dom, d, w, cfg%emission(e)%direction, curved)) cycle
             end if
-            p%source(k)%amplitude(w, d) = cfg%emission(e)%flux*cosine
+            p%source(k)%amplitude(w, d) = cfg%emission(e)%flux*cosine*share
           end do
         end associate
       end do
@@ -191,15 +196,47 @@ contains
     if (flux > 0) g = g/flux
   end subroutine half_maxwellian
 
+  !> Outward normal of the surface that wall w stands for: that of the sphere or cylinder on their
+  !> curved side, that of the face itself elsewhere.
+  subroutine surface_normal(dom, cfg, d, w, n, curved)
+    type(domain_t), intent(in) :: dom
+    type(config_t), intent(in) :: cfg
+    integer, intent(in) :: d, w
+    real(dp), intent(out) :: n(3)
+    logical, intent(out) :: curved
+    integer :: b, nd, idx(3)
+    curved = .false.
+    n = 0
+    n(d) = dom%walls(d)%normal(w)
+    b = dom%walls(d)%surface(w) - body_surface(0)
+    if (b < 1) return
+    associate (o => cfg%body(b))
+      if (o%shape /= 'sphere' .and. o%shape /= 'cylinder') return
+      if (o%shape == 'cylinder' .and. o%axis == d) return      ! a flat end
+      nd = dom%ndim
+      n = 0
+      idx = line_index(dom, d, dom%walls(d)%line(w))
+      n(1:nd) = dom%lo(1:nd) + (idx(1:nd) - 0.5_dp)*dom%dx(1:nd) - o%center(1:nd)
+      n(d) = dom%lo(d) + (dom%off(d) + dom%walls(d)%face(w))*dom%dx(d) - o%center(d)
+      if (o%shape == 'cylinder') n(o%axis) = 0
+      n = n/max(norm2(n), tiny(1.0_dp))
+      curved = .true.
+    end associate
+  end subroutine surface_normal
+
   !> Whether a body blocks the light that reaches the centre of wall w (light travels along dir).
-  logical function shadowed(dom, d, w, dir)
+  !> A curved body is convex, so the steps that stand for it cast no shadow on it.
+  logical function shadowed(dom, d, w, dir, curved)
     type(domain_t), intent(in) :: dom
     integer, intent(in) :: d, w
     real(dp), intent(in) :: dir(3)
+    logical, intent(in) :: curved
     real(dp) :: x(3), step(3), tnext(3), u(3)
-    integer :: idx(3), k, moves, inc(3)
+    integer :: idx(3), k, moves, inc(3), own
     shadowed = .false.
     if (.not. dom%any_body) return
+    own = 0
+    if (curved) own = dom%walls(d)%surface(w) - body_surface(0)
     idx = line_index(dom, d, dom%walls(d)%line(w))
     idx(d) = dom%off(d) + dom%walls(d)%face(w) + merge(1, 0, dom%walls(d)%normal(w) > 0)  ! the fluid cell
     x = idx - 0.5_dp
@@ -231,7 +268,8 @@ contains
         if (.not. dom%periodic(k)) return
         idx(k) = modulo(idx(k) - 1, dom%nglob(k)) + 1
       end if
-      if (dom%solid(idx(1), idx(2), idx(3)) /= 0) then
+      k = dom%solid(idx(1), idx(2), idx(3))
+      if (k /= 0 .and. k /= own) then
         shadowed = .true.
         return
       end if

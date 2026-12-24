@@ -66,19 +66,45 @@ def test_charge_budget(simulate, material):
         assert np.ptp(inside) == 0
 
 
-def test_light_falls_on_the_projected_width(simulate):
-    """Emission from a lit body is the flux times the width it shows, whatever the staircase does."""
-    config = scene(steps=10)
+@pytest.mark.parametrize("direction", [None, [1.0, 0.0, 0.0], [1.0, 0.5, 0.0], [1.0, 1.0, 0.0]])
+def test_light_falls_on_the_smooth_body(simulate, direction):
+    """A staircase emits what the circle it stands for would: flux times its width across the light,
+    or times its circumference without a direction."""
+    config = scene(steps=2)
+    config["grid"]["cells"] = [96, 80]
     config["species"] = [plasma()[0] | dict(empty=True)]
-    config["emission"][0]["flux"] = 1e-9
+    config["emission"][0].update(flux=1e-9, direction=direction)
+    if direction is None:
+        del config["emission"][0]["direction"]
     r = simulate(config)
-    direction = np.array([1.0, 0.5]) / np.hypot(1, 0.5)
-    i, j = np.nonzero(r.solid == 1)
-    corners = [(a, b) for a in (0, 1) for b in (0, 1)]
-    # Width of the staircase body across the light.
-    across = np.concatenate([(i + a) * 0.5 * -direction[1] + (j + b) * 0.5 * direction[0] for a, b in corners])
     rate = r.surfaces["probe"].emitted["e"][-1] / r.history["time"][-1]
-    assert abs(rate / (1e-9 * np.ptp(across)) - 1) < 0.12
+    assert abs(rate / (1e-9 * 1.6 * (2 if direction else 2 * np.pi)) - 1) < 0.02
+
+
+def test_lit_insulating_cylinder_charges_smoothly(simulate):
+    """Steps of a lit insulating circle must not charge against each other: with the light taken face
+    by face, the upright ones next to the terminator went negative and the lit ones ran away."""
+    v = 5.5 * np.sqrt(0.22)
+    config = dict(
+        run=dict(dt=0.1, steps=400),
+        grid=dict(cells=[20, 40], lower=[0.0, 0.0], upper=[4.0, 8.0]),
+        boundary=dict(
+            x1_lower=dict(particles="reflect", field="field"),
+            x1_upper=dict(particles="reflect", field="field"),
+            x2_lower=dict(particles="reservoir", field="potential"),
+            x2_upper=dict(particles="reservoir", field="potential"),
+        ),
+        species=plasma(nv=24)
+        + [dict(name="p", charge=-1, mass=1, cells=[24, 24], lower=[-v, -v], upper=[v, v], empty=True)],
+        body=[dict(name="rock", shape="sphere", center=[0.0, 4.0], radius=1.0, material="insulator")],
+        emission=[dict(surface="rock", species="p", flux=4.2, temperature=0.22, direction=[0.0, -1.0, 0.0])],
+        output=dict(fields_every=400),
+    )
+    config["species"][1].update(lower=[-1.3, -1.3], upper=[1.3, 1.3])
+    r = simulate(config)
+    late = r.history["step"] > 150
+    assert r.history["phi_max"][late].max() < 0.6
+    assert abs(r.history["lost_p"]).max() < 1e-4 * r.history["number_p"][-1]
 
 
 def test_shadow(simulate):
