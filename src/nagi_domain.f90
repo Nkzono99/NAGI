@@ -9,7 +9,7 @@ module nagi_domain
   use nagi_config
   implicit none
   private
-  public :: domain_t, walls_t, init_domain, estimate_halo, fill_ghosts, sync_faces, gather_cells
+  public :: domain_t, walls_t, init_domain, estimate_halo, fill_ghosts, sync_faces, gather_cells, block_of
   public :: body_surface, surface_name, line_index, find_face, surface_normal
 
   !> Faces between a fluid cell and a solid (a body, or a domain face that takes particles).
@@ -773,23 +773,32 @@ contains
     a(dom%n(d), :) = a(dom%n(d), :) + rhi
   end subroutine sync_faces
 
+  !> The block of rank r: n cells from off+1 on.
+  subroutine block_of(dom, r, off, n)
+    type(domain_t), intent(in) :: dom
+    integer, intent(in) :: r
+    integer, intent(out) :: off(3), n(3)
+    integer :: c(3), d, ierr
+    call MPI_Cart_coords(dom%comm, r, 3, c, ierr)
+    do d = 1, 3
+      off(d) = dom%border(c(d), d)
+      n(d) = dom%border(c(d) + 1, d) - off(d)
+    end do
+  end subroutine block_of
+
   !> Collect one value per cell on rank 0.
   subroutine gather_cells(dom, a, whole)
     type(domain_t), intent(in) :: dom
     real(dp), intent(in) :: a(dom%ncell)
     real(dp), intent(out) :: whole(:, :, :)     ! used on rank 0
-    integer :: r, ierr, c(3), off(3), n(3), d
+    integer :: r, ierr, off(3), n(3)
     real(dp), allocatable :: buf(:)
     if (dom%rank /= 0) then
       call MPI_Send(a, dom%ncell, MPI_DOUBLE_PRECISION, 0, 31, dom%comm, ierr)
       return
     end if
     do r = 0, dom%nranks - 1
-      call MPI_Cart_coords(dom%comm, r, 3, c, ierr)
-      do d = 1, 3
-        off(d) = dom%border(c(d), d)
-        n(d) = dom%border(c(d) + 1, d) - off(d)
-      end do
+      call block_of(dom, r, off, n)
       if (r == 0) then
         buf = a
       else
