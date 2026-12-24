@@ -135,3 +135,15 @@ def test_surface_charge_on_an_insulating_wall(simulate):
     e, rho, dx = r.field("e1")[-1], r.field("rho")[-1], 0.25
     want = wall.charge[-1] + np.cumsum(rho) * dx - 0.5 * rho * dx
     assert np.allclose(e, want, rtol=1e-5)
+
+
+def test_iterations_do_not_grow_with_the_grid(simulate):
+    """Bodies, permittivity and long cells included."""
+    wall = dict(particles="absorb", field="potential")
+    sides = dict(x1_lower=wall, x1_upper=wall, x2="periodic")
+    rock = dict(name="rock", shape="sphere", center=[3.0, 3.0], radius=1.5, material="insulator", permittivity=5.0)
+    rod = dict(name="rod", shape="sphere", center=[7.0, 5.0], radius=1.0, material="conductor", potential=1.0)
+    for cells in ([32, 32], [256, 256], [30, 210]):
+        config = field_only(cells, [10.0, 8.0], sides, gas(2), body=[rock, rod])
+        config["poisson"]["tolerance"] = 1e-8
+        assert 0 < simulate(config).history["poisson_iterations"][0] <= 25, cells

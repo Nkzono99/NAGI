@@ -46,7 +46,8 @@ nagi plot output                 # 図
 
 並列では `OMP_NUM_THREADS=8 mpiexec -n 4 nagi-sim nagi.toml` のように起動します。rank どうしが同じコアを共有すると
 100 倍以上遅くなるので、コアの割り当てを確かめてください。Intel MPI では `I_MPI_PIN_DOMAIN` に rank あたりの論理 CPU の数を渡します。
-ハイパースレッドが 2 本ある機械で 8 thread なら `I_MPI_PIN_DOMAIN=16:compact` です（`omp` と書くと 4 コアに 8 thread が載ります）。
+ハイパースレッドが 2 本ある機械で 8 コアずつなら `I_MPI_PIN_DOMAIN=16:compact` です（`omp` と書くと 4 コアに 8 thread が載ります）。
+1 コアに 2 thread を置く（この例では `OMP_NUM_THREADS=16 OMP_PLACES=threads`）と、Intel Xeon Max 9480 では 1 割速くなりました。
 rank あたり 2〜16 thread なら速さの差は 1 割以内で、1 thread と 32 thread は 1〜2 割遅くなりました（32 コア）。
 途中で止まった計算は `nagi-sim nagi.toml --resume` で続きから進みます。
 

@@ -266,6 +266,29 @@ def test_ranks_do_not_change_the_result(simulate, cut, material):
 
 
 @pytest.mark.mpi
+@pytest.mark.parametrize("cut", [[2, 1], [1, 2], [3, 2]])
+@pytest.mark.parametrize("mirror", [False, True])
+def test_values_that_travel_several_cells_across_ranks(simulate, monkeypatch, cut, mirror):
+    """Fast electrons cross five cells in a step, ions less than one."""
+    config = scene(6, "insulator", dt=0.5)
+    if mirror:
+        del config["boundary"]["x2"]
+        face = dict(particles="reflect", field="field", value=0)
+        config["boundary"] |= dict(x2_lower=face, x2_upper=face)
+    config["output"] = dict(fields_every=6, history_every=1)
+    a = simulate(config)
+    config["grid"]["ranks"] = cut
+    monkeypatch.setenv("I_MPI_CBWR", "2")  # Intel MPI adds in an order that depends on where the ranks sit
+    b = simulate(config, ranks=int(np.prod(cut)), threads=1)
+    for key in ("field_energy", "kinetic_energy", "phi_min", "number_e", "number_i", "l2_e"):
+        assert np.allclose(a.history[key], b.history[key], rtol=1e-6, atol=1e-7), key
+    assert np.allclose(a.field("phi"), b.field("phi"), atol=1e-5)
+    # Lines are handed to the threads as they arrive, which must not show.
+    c = simulate(config, ranks=int(np.prod(cut)), threads=3)
+    assert (b.path / "history.csv").read_text() == (c.path / "history.csv").read_text()
+
+
+@pytest.mark.mpi
 def test_resume_on_another_cut(simulate, tmp_path):
     whole = simulate(scene(20))
     part = tmp_path / "part"

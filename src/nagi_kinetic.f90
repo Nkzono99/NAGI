@@ -5,6 +5,7 @@ module nagi_kinetic
   use nagi_config
   use nagi_advect
   use nagi_domain
+  !$ use omp_lib, only: omp_get_max_threads, omp_get_thread_num
   implicit none
   private
   public :: plasma_t, init_plasma, sweep_space, kick, moments, max_shift, kick_t, plan_kick, NMOMENT
@@ -27,7 +28,20 @@ module nagi_kinetic
     type(source_t), allocatable :: source(:)
     integer, allocatable :: chunk(:)                ! first velocity of each chunk, and nv+1
     real(dp), allocatable :: absorbed(:), emitted(:) ! numbers since the start, by surface
+    real(dp), allocatable :: density(:)             ! (cell), as the last sweep in space left it
+    logical :: counted = .false.                    ! density belongs to f as it is now
   end type plasma_t
+
+  !> What a sweep reads beyond one end of its lines. A value that travels s cells and a fraction reads
+  !> s+3 cells upstream and 2-s downstream, so each layer is needed for one side of the velocity grid
+  !> only. The parcel of a line holds pieces of layers, chunk after chunk.
+  type :: seam_t
+    integer :: n = 0                                ! values per line
+    integer, allocatable :: first(:), last(:)       ! velocities of each piece
+    integer, allocatable :: layer(:)                ! its distance from the block, 1 for the next cell
+    integer, allocatable :: at(:)                   ! values before it in the parcel
+    integer, allocatable :: start(:)                ! chunk ic has the pieces start(ic)..start(ic+1)-1
+  end type seam_t
 
   !> Shifts along velocities that advance dv/dt = q/m (E + v x B) over dt.
   type :: kick_t
@@ -38,9 +52,13 @@ module nagi_kinetic
 
   integer, parameter :: CHUNK_TARGET = 256
   integer, parameter :: NMOMENT = 8
+  ! What lies beyond the end of a line: nothing, its other end, or a parcel (a neighbour's cells or a mirror image).
+  integer, parameter :: NOTHING = 0, OTHER_END = 1, PARCEL = 2
+  integer, parameter :: MESSAGE_VALUES = 32768, MAX_MESSAGES = 64
+  integer, parameter :: TASK_VALUES = 65536         ! cells worth handing to a thread, about 0.1 ms of work
 
-  ! Ghost layers of the sweep under way. Kept, because fresh pages cost as much as filling them.
-  real(dp), allocatable, target :: ghosts(:), parcels(:)
+  ! Parcels of the sweep under way. Kept, because fresh pages cost as much as filling them.
+  real(dp), allocatable, target :: received(:), sent(:)
 
 contains
 
@@ -114,6 +132,7 @@ contains
     allocate (p%absorbed(6 + size(cfg%body)), p%emitted(6 + size(cfg%body)))
     p%absorbed = 0
     p%emitted = 0
+    allocate (p%density(dom%ncell))
   end subroutine init_plasma
 
   pure real(dp) function sinc(x)
@@ -257,41 +276,148 @@ contains
   ! ---- space ---------------------------------------------------------
 
   !> f(x) <- f(x - v dt) along d. charge(face, line) collects the charge per unit area each
-  !> wall gains, for surfaces that keep it where it lands.
-  subroutine sweep_space(p, dom, d, dt, charge)
+  !> wall gains, for surfaces that keep it where it lands. With count, the density is summed as well.
+  subroutine sweep_space(p, dom, d, dt, charge, count)
     type(plasma_t), intent(inout) :: p
     type(domain_t), intent(in) :: dom
     integer, intent(in) :: d
     real(dp), intent(in) :: dt
     real(dp), intent(inout) :: charge(0:, :)
-    real(dp), pointer, contiguous :: below(:, :, :), above(:, :, :)
-    real(dp), allocatable :: coef(:, :), gain(:, :), give(:, :), q(:, :), moved(:, :)
-    integer, allocatable :: sgn(:), shift(:)
-    integer :: h, nl, nc, t, ic, w, m
+    logical, intent(in) :: count
+    real(dp), allocatable :: coef(:, :), gain(:, :), give(:, :), q(:, :, :), moved(:, :, :), part(:, :)
+    integer, allocatable :: sgn(:), shift(:), mirror(:), req(:), group(:), missing(:), which(:)
+    type(seam_t) :: seam(2)
+    integer :: beyond(2), h, nl, nc, t, ic, k, w, m, c, i, g, ng, wide, side, nrecv, nsend, left, ndone, me, nthread, some, ierr
+    integer(i8) :: n1, n2                          ! values per line beyond the lower and the upper end
     real(dp) :: a, unit, area
+    logical :: talks, early
     h = dom%h(d)
     nl = dom%nline(d)
     nc = size(p%chunk) - 1
     m = spaced(maxval(p%chunk(2:) - p%chunk(:nc)))
-    call reserve(ghosts, 2_i8*p%nv*h*nl)
-    below(1:p%nv, 1:h, 1:nl) => ghosts(1:int(p%nv, i8)*h*nl)
-    above(1:p%nv, 1:h, 1:nl) => ghosts(int(p%nv, i8)*h*nl + 1:2_i8*p%nv*h*nl)
     allocate (coef(spaced(p%nv), NCOEF), sgn(p%nv), shift(p%nv))
-    allocate (gain(nc, dom%walls(d)%n), give(nc, dom%walls(d)%n))
+    call shift_coefs(p%nv, p%v(:, d)*(dt/dom%dx(d)), sgn, shift, coef, size(coef, 1))
+    do side = 1, 2
+      if (dom%dims(d) == 1 .and. dom%periodic(d)) then
+        beyond(side) = OTHER_END
+      else if (dom%nbr(side, d) /= MPI_PROC_NULL .or. dom%reflect(side, d)) then
+        beyond(side) = PARCEL
+      else
+        beyond(side) = NOTHING
+      end if
+      call plan_seam(seam(side), p, d, h, sgn, shift, side)
+    end do
+    talks = dom%dims(d) > 1
+    n1 = seam(1)%n
+    n2 = seam(2)%n
+    call reserve(received, (n1 + n2)*nl + 1)
+    call reserve(sent, merge((n1 + n2)*nl, 0_i8, talks) + 1)
+    allocate (gain(nc, dom%walls(d)%n), give(nc, dom%walls(d)%n), part(merge(dom%ncell, 0, count), nc))
     gain = 0
     give = 0
-    call exchange_halo(p, dom, d, below, above)
-    call shift_coefs(p%nv, p%v(:, d)*(dt/dom%dx(d)), sgn, shift, coef, size(coef, 1))
-    !$omp parallel private(q, moved)
-    allocate (q(m, 0:dom%n(d) + 2*h + 6), moved(m, 0:dom%n(d) + 4))
-    !$omp do collapse(2) schedule(static)
-    do t = 1, nl
-      do ic = 1, nc
-        call sweep_line(p, dom, d, t, ic, coef, sgn, shift, below(:, :, t), above(:, :, t), gain, give, &
-                        q, moved, m)
+    mirror = [(i, i=1, p%nv)]
+    i = product(p%cfg%nv(1:d - 1))
+    mirror = mirror + (p%cfg%nv(d) - 1 - 2*mod((mirror - 1)/i, p%cfg%nv(d)))*i
+    ! Lines travel in groups, so that work on the first can begin while others are on their way.
+    wide = max((nl + MAX_MESSAGES - 1)/MAX_MESSAGES, MESSAGE_VALUES/max(seam(1)%n, seam(2)%n))
+    wide = min(wide, nl, huge(1)/max(seam(1)%n, seam(2)%n))
+    ng = (nl + wide - 1)/wide
+    some = 1 + int(TASK_VALUES/(int(wide, i8)*dom%n(d)*(p%chunk(2) - p%chunk(1))))       ! chunks per task
+    allocate (req(4*ng), group(4*ng), which(4*ng), missing(ng))
+    missing = 0
+    nrecv = 0
+    if (talks) then
+      do g = 1, ng
+        do side = 1, 2
+          if (dom%nbr(side, d) == MPI_PROC_NULL) cycle
+          nrecv = nrecv + 1
+          group(nrecv) = g
+          missing(g) = missing(g) + 1
+          call MPI_Irecv(received(merge(0_i8, n1*nl, side == 1) + int(g - 1, i8)*wide*seam(side)%n + 1), &
+                         lines(g)*seam(side)%n, MPI_DOUBLE_PRECISION, dom%nbr(side, d), 40 + side, dom%comm, req(nrecv), ierr)
+        end do
       end do
-    end do
+    end if
+    nthread = 1
+    !$ nthread = omp_get_max_threads()
+    ! A lone thread would leave its neighbours waiting while it works on the first lines.
+    early = talks .and. nthread > 1
+    allocate (q(m, 0:dom%n(d) + 2*h + 6, nthread), moved(m, 0:dom%n(d) + 4, nthread))
+    !$omp parallel private(me, t, ic, k)
+    me = 1
+    !$ me = omp_get_thread_num() + 1
+    q(:, :, me) = 0
+    if (any(beyond == PARCEL)) then
+      !$omp do schedule(static)
+      do t = 1, nl
+        call fill_parcels(p, dom, d, t, seam, mirror, received((t - 1)*n1 + 1), received(n1*nl + (t - 1)*n2 + 1), &
+                          sent(merge((t - 1)*n2, 0_i8, talks) + 1), sent(merge(n2*nl + (t - 1)*n1, 0_i8, talks) + 1))
+      end do
+      !$omp end do
+    end if
+    if (talks) then
+      !$omp master
+      nsend = 0
+      do g = 1, ng
+        do side = 1, 2
+          if (dom%nbr(side, d) == MPI_PROC_NULL) cycle
+          nsend = nsend + 1
+          call MPI_Isend(sent(merge(0_i8, n2*nl, side == 1) + int(g - 1, i8)*wide*seam(3 - side)%n + 1), &
+                         lines(g)*seam(3 - side)%n, MPI_DOUBLE_PRECISION, dom%nbr(side, d), 43 - side, dom%comm, &
+                         req(nrecv + nsend), ierr)
+        end do
+      end do
+      if (.not. early) call MPI_Waitall(nrecv + nsend, req, MPI_STATUSES_IGNORE, ierr)
+      !$omp end master
+    end if
+    if (early) then
+      ! One thread sees to the messages and hands out the lines that have what they need.
+      !$omp master
+      left = nrecv
+      do while (left > 0)
+        call MPI_Waitsome(nrecv + nsend, req, ndone, which, MPI_STATUSES_IGNORE, ierr)
+        do i = 1, ndone
+          if (which(i) > nrecv) cycle
+          left = left - 1
+          g = group(which(i))
+          missing(g) = missing(g) - 1
+          if (missing(g) > 0) cycle
+          do k = 1, nc, some
+            !$omp task firstprivate(g, k) private(me, t, ic)
+            me = 1
+            !$ me = omp_get_thread_num() + 1
+            do t = (g - 1)*wide + 1, (g - 1)*wide + lines(g)
+              do ic = k, min(k + some - 1, nc)
+                call sweep_line(p, dom, d, t, ic, coef, sgn, shift, seam, beyond, received((t - 1)*n1 + 1), &
+                                received(n1*nl + (t - 1)*n2 + 1), gain, give, q(1, 0, me), moved(1, 0, me), m, count, part)
+              end do
+            end do
+            !$omp end task
+          end do
+        end do
+      end do
+      call MPI_Waitall(nrecv + nsend, req, MPI_STATUSES_IGNORE, ierr)
+      !$omp end master
+      !$omp barrier
+    else
+      !$omp do collapse(2) schedule(static)
+      do t = 1, nl
+        do ic = 1, nc
+          call sweep_line(p, dom, d, t, ic, coef, sgn, shift, seam, beyond, received((t - 1)*n1 + 1), &
+                          received(n1*nl + (t - 1)*n2 + 1), gain, give, q(1, 0, me), moved(1, 0, me), m, count, part)
+        end do
+      end do
+      !$omp end do
+    end if
+    if (count) then
+      !$omp do private(c) schedule(static)
+      do c = 1, dom%ncell
+        p%density(c) = sum(part(c, :))*p%dvol
+      end do
+      !$omp end do
+    end if
     !$omp end parallel
+    p%counted = count
     ! f per cell width -> number per unit area; the area is that of a cell face.
     unit = p%dvol*dom%dx(d)
     area = dom%volume/dom%dx(d)
@@ -305,15 +431,139 @@ contains
         charge(dom%walls(d)%face(w), dom%walls(d)%line(w)) = charge(dom%walls(d)%face(w), dom%walls(d)%line(w)) + a
       end associate
     end do
+  contains
+    pure integer function lines(g)
+      integer, intent(in) :: g
+      lines = min(wide, nl - (g - 1)*wide)
+    end function lines
   end subroutine sweep_space
 
+  !> The pieces that a sweep reads beyond the lower (side 1) or the upper end of a line.
+  subroutine plan_seam(seam, p, d, h, sgn, shift, side)
+    type(seam_t), intent(out) :: seam
+    type(plasma_t), intent(in) :: p
+    integer, intent(in) :: d, h, sgn(:), shift(:), side
+    logical :: wanted(p%cfg%nv(d), h)
+    integer :: ic, k, j, iv, a, n, np, row, stepv
+    row = p%cfg%nv(1)
+    stepv = product(p%cfg%nv(1:d - 1))
+    do k = 1, h
+      do j = 1, p%cfg%nv(d)
+        iv = 1 + (j - 1)*stepv
+        if (sgn(iv) == merge(1, -1, side == 1)) then
+          wanted(j, k) = shift(iv) >= k - 3
+        else
+          wanted(j, k) = shift(iv) <= 2 - k
+        end if
+      end do
+    end do
+    n = h*(p%nv/row)
+    allocate (seam%first(n), seam%last(n), seam%layer(n), seam%at(n), seam%start(size(p%chunk)))
+    np = 0
+    do ic = 1, size(p%chunk) - 1
+      seam%start(ic) = np + 1
+      do k = 1, h
+        do iv = p%chunk(ic), p%chunk(ic + 1) - 1, row
+          if (d == 1) then
+            ! Velocities rise along the row: those wanted lie side by side.
+            n = count(wanted(:, k))
+            if (n == 0) exit
+            a = iv - 1 + first_true(wanted(:, k))
+          else
+            if (.not. wanted(mod((iv - 1)/stepv, p%cfg%nv(d)) + 1, k)) cycle
+            n = row
+            a = iv
+          end if
+          if (np >= seam%start(ic)) then
+            if (seam%layer(np) == k .and. seam%last(np) == a - 1) then
+              seam%last(np) = a + n - 1
+              seam%n = seam%n + n
+              cycle
+            end if
+          end if
+          np = np + 1
+          seam%first(np) = a
+          seam%last(np) = a + n - 1
+          seam%layer(np) = k
+          seam%at(np) = seam%n
+          seam%n = seam%n + n
+        end do
+      end do
+    end do
+    seam%start(size(p%chunk)) = np + 1
+  end subroutine plan_seam
+
+  !> Line t: what the neighbours read beyond their ends, and the mirror image beyond a reflecting face.
+  subroutine fill_parcels(p, dom, d, t, seam, mirror, below, above, to_below, to_above)
+    type(plasma_t), intent(in) :: p
+    type(domain_t), intent(in) :: dom
+    integer, intent(in) :: d, t, mirror(:)
+    type(seam_t), intent(in) :: seam(2)
+    real(dp), intent(inout) :: below(*), above(*), to_below(*), to_above(*)
+    integer :: k, c, st
+    st = dom%stride(d)
+    c = dom%line0(t, d)
+    if (dom%nbr(1, d) /= MPI_PROC_NULL) then
+      do k = 1, size_of(seam(2))
+        call copy_piece(seam(2), k, p%f(1, c + (seam(2)%layer(k) - 1)*st), to_below)
+      end do
+    else if (dom%reflect(1, d)) then
+      do k = 1, size_of(seam(1))
+        call copy_mirrored(seam(1), k, p%f(1, c + (seam(1)%layer(k) - 1)*st), below)
+      end do
+    end if
+    if (dom%nbr(2, d) /= MPI_PROC_NULL) then
+      do k = 1, size_of(seam(1))
+        call copy_piece(seam(1), k, p%f(1, c + (dom%n(d) - seam(1)%layer(k))*st), to_above)
+      end do
+    else if (dom%reflect(2, d)) then
+      do k = 1, size_of(seam(2))
+        call copy_mirrored(seam(2), k, p%f(1, c + (dom%n(d) - seam(2)%layer(k))*st), above)
+      end do
+    end if
+  contains
+    pure integer function size_of(s)
+      type(seam_t), intent(in) :: s
+      size_of = s%start(size(s%start)) - 1
+    end function size_of
+
+    subroutine copy_piece(s, k, f, a)
+      type(seam_t), intent(in) :: s
+      integer, intent(in) :: k
+      real(dp), intent(in) :: f(*)
+      real(dp), intent(inout) :: a(*)
+      integer :: i, i0
+      i0 = s%at(k) + 1 - s%first(k)
+      !$omp simd
+      do i = s%first(k), s%last(k)
+        a(i0 + i) = f(i)
+      end do
+    end subroutine copy_piece
+
+    subroutine copy_mirrored(s, k, f, a)
+      type(seam_t), intent(in) :: s
+      integer, intent(in) :: k
+      real(dp), intent(in) :: f(*)
+      real(dp), intent(inout) :: a(*)
+      integer :: i, i0
+      i0 = s%at(k) + 1 - s%first(k)
+      !$omp simd
+      do i = s%first(k), s%last(k)
+        a(i0 + i) = f(mirror(i))
+      end do
+    end subroutine copy_mirrored
+  end subroutine fill_parcels
+
   !> One line, one chunk of velocities.
-  subroutine sweep_line(p, dom, d, t, ic, coef, sgn, shift, below, above, gain, give, q, moved, ldq)
+  subroutine sweep_line(p, dom, d, t, ic, coef, sgn, shift, seam, beyond, below, above, gain, give, q, moved, ldq, &
+                        count, part)
     type(plasma_t), intent(inout) :: p
     type(domain_t), intent(in) :: dom
-    integer, intent(in) :: d, t, ic, sgn(:), shift(:), ldq
-    real(dp), intent(in) :: coef(spaced(p%nv), NCOEF), below(p%nv, *), above(p%nv, *)
-    real(dp), intent(inout) :: gain(:, :), give(:, :)
+    integer, intent(in) :: d, t, ic, sgn(:), shift(:), beyond(2), ldq
+    type(seam_t), intent(in) :: seam(2)
+    logical, intent(in) :: count
+    real(dp), intent(in) :: coef(spaced(p%nv), NCOEF), below(*), above(*)
+    real(dp), intent(inout) :: gain(:, :), give(:, :), part(:, :)
     real(dp), intent(inout) :: q(ldq, 0:*), moved(ldq, 0:*)     ! workspace
     integer :: n, h, v0, m, i, j, k, c0, st, r, g0, g1, r0, r1, i0, i1, nloc, far
     integer :: up, down, first, last, inflow, outflow          ! the ends as the current velocities see them
@@ -332,9 +582,13 @@ contains
     in_hi = in_lo + 1
     out_lo = in_lo + 2
     out_hi = in_lo + 4
-    do i = 1, h
-      q(1:m, i) = below(v0 + 1:v0 + m, i)
-      q(1:m, h + n + i) = above(v0 + 1:v0 + m, i)
+    do k = seam(1)%start(ic), seam(1)%start(ic + 1) - 1
+      j = seam(1)%layer(k)
+      call take_piece(seam(1), k, beyond(1), below, p%f(1, c0 + (n - j)*st), q(1, h + 1 - j))
+    end do
+    do k = seam(2)%start(ic), seam(2)%start(ic + 1) - 1
+      j = seam(2)%layer(k)
+      call take_piece(seam(2), k, beyond(2), above, p%f(1, c0 + (j - 1)*st), q(1, h + n + j))
     end do
     do i = 1, n
       q(1:m, h + i) = p%f(v0 + 1:v0 + m, c0 + (i - 1)*st)
@@ -414,7 +668,38 @@ contains
         end do
       end do
     end associate
+    if (count) then
+      do i = 1, n
+        total = 0
+        !$omp simd reduction(+:total)
+        do k = v0 + 1, v0 + m
+          total = total + p%f(k, c0 + (i - 1)*st)
+        end do
+        part(c0 + (i - 1)*st, ic) = total
+      end do
+    end if
   contains
+    !> Piece k of a layer into its column, from the parcel or from the cell f at the other end of the line.
+    subroutine take_piece(s, k, from, a, f, col)
+      type(seam_t), intent(in) :: s
+      integer, intent(in) :: k, from
+      real(dp), intent(in) :: a(*), f(*)
+      real(dp), intent(inout) :: col(*)
+      integer :: i, i0
+      if (from == PARCEL) then
+        i0 = s%at(k) + 1 - s%first(k)
+        !$omp simd
+        do i = s%first(k), s%last(k)
+          col(i - v0) = a(i0 + i)
+        end do
+      else if (from == OTHER_END) then
+        !$omp simd
+        do i = s%first(k), s%last(k)
+          col(i - v0) = f(i)
+        end do
+      end if
+    end subroutine take_piece
+
     !> Last of the velocities r0..g1 that travel as many whole cells as r0.
     pure integer function last_alike(r0, g1) result(r1)
       integer, intent(in) :: r0, g1
@@ -481,80 +766,6 @@ contains
     allocate (a(n))
   end subroutine reserve
 
-  !> The h layers next to the block along d, from the neighbours or the mirror image.
-  subroutine exchange_halo(p, dom, d, below, above)
-    type(plasma_t), intent(in) :: p
-    type(domain_t), intent(in) :: dom
-    integer, intent(in) :: d
-    real(dp), contiguous, intent(out) :: below(:, :, :), above(:, :, :)
-    real(dp), pointer, contiguous :: slo(:, :, :), shi(:, :, :)
-    integer :: h, n, nl, st, t, k, c, ierr, vtype, req(4), iv, stepv, id, mirror(p%nv), far
-    integer(i8) :: layer
-    logical :: self
-    h = dom%h(d)
-    n = dom%n(d)
-    nl = dom%nline(d)
-    st = dom%stride(d)
-    self = dom%nbr(1, d) == dom%rank .and. dom%nbr(2, d) == dom%rank
-    if (self) then
-      !$omp parallel do private(k, c) schedule(static)
-      do t = 1, nl
-        c = dom%line0(t, d)
-        do k = 1, h
-          below(:, k, t) = p%f(1:p%nv, c + (n - h + k - 1)*st)
-          above(:, k, t) = p%f(1:p%nv, c + (k - 1)*st)
-        end do
-      end do
-      return
-    end if
-    stepv = product(p%cfg%nv(1:d - 1))
-    do iv = 1, p%nv
-      id = mod((iv - 1)/stepv, p%cfg%nv(d))
-      mirror(iv) = iv + (p%cfg%nv(d) - 1 - 2*id)*stepv
-    end do
-    layer = int(p%nv, i8)*h*nl
-    call reserve(parcels, 2*layer)
-    slo(1:p%nv, 1:h, 1:nl) => parcels(1:layer)
-    shi(1:p%nv, 1:h, 1:nl) => parcels(layer + 1:2*layer)
-    far = (n - 1)*st
-    !$omp parallel do private(k, c) schedule(static)
-    do t = 1, nl
-      c = dom%line0(t, d)
-      ! Without a neighbour the layers hold the mirror image or nothing.
-      if (dom%nbr(1, d) /= MPI_PROC_NULL) then
-        do k = 1, h
-          slo(:, k, t) = p%f(1:p%nv, c + (k - 1)*st)
-        end do
-      else if (dom%reflect(1, d)) then
-        do k = 1, h
-          below(:, h + 1 - k, t) = p%f(mirror, c + (k - 1)*st)
-        end do
-      else
-        below(:, :, t) = 0
-      end if
-      if (dom%nbr(2, d) /= MPI_PROC_NULL) then
-        do k = 1, h
-          shi(:, k, t) = p%f(1:p%nv, c + far - (h - k)*st)
-        end do
-      else if (dom%reflect(2, d)) then
-        do k = 1, h
-          above(:, k, t) = p%f(mirror, c + far - (k - 1)*st)
-        end do
-      else
-        above(:, :, t) = 0
-      end if
-    end do
-    ! One element is a whole velocity grid, so counts stay small.
-    call MPI_Type_contiguous(p%nv, MPI_DOUBLE_PRECISION, vtype, ierr)
-    call MPI_Type_commit(vtype, ierr)
-    call MPI_Irecv(below, h*nl, vtype, dom%nbr(1, d), 41, dom%comm, req(1), ierr)
-    call MPI_Irecv(above, h*nl, vtype, dom%nbr(2, d), 42, dom%comm, req(2), ierr)
-    call MPI_Isend(slo, h*nl, vtype, dom%nbr(1, d), 42, dom%comm, req(3), ierr)
-    call MPI_Isend(shi, h*nl, vtype, dom%nbr(2, d), 41, dom%comm, req(4), ierr)
-    call MPI_Waitall(4, req, MPI_STATUSES_IGNORE, ierr)
-    call MPI_Type_free(vtype, ierr)
-  end subroutine exchange_halo
-
   ! ---- velocity ------------------------------------------------------
 
   !> Order and effective times of the shifts. Each shift moves v_i by dt*a_i, and a_i does not
@@ -613,6 +824,7 @@ contains
     v1 = p%cfg%vlo(1) + ([(k, k=1, n1)] - 0.5_dp)*p%cfg%dv(1)
     v2 = p%cfg%vlo(2) + ([(k, k=1, n2)] - 0.5_dp)*p%cfg%dv(2)
     v3 = p%cfg%vlo(3) + ([(k, k=1, n3)] - 0.5_dp)*p%cfg%dv(3)
+    p%counted = .false.
     allocate (fluid(dom%ncell))
     c = 0
     do i3 = 1, dom%n(3)

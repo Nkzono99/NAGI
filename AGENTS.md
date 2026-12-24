@@ -28,4 +28,4 @@
 ## モジュール
 
 `nagi_base`（種別、エラー）→ `nagi_advect`（1 次元の移流。AVX-512 の核は `nagi_vector.c`）→ `nagi_config`（入力）→ `nagi_domain`（分割、物体、壁）→
-`nagi_kinetic`（空間・速度の移流、放出、モーメント）、`nagi_poisson`（電場）→ `nagi_skin`（曲面の絶縁体の電荷の分け合い）→ `nagi_output` → `nagi_simulation`（時間の進行、checkpoint）。
+`nagi_kinetic`（空間・速度の移流、放出、モーメント）、`nagi_multigrid`（電場の前処理）→ `nagi_poisson`（電場）→ `nagi_skin`（曲面の絶縁体の電荷の分け合い）→ `nagi_output` → `nagi_simulation`（時間の進行、checkpoint）。

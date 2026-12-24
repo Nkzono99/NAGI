@@ -209,7 +209,7 @@ contains
       allocate (charge(0:sim%dom%n(d), sim%dom%nline(d)))
       charge = 0
       do s = 1, size(sim%plasma)
-        call sweep_space(sim%plasma(s), sim%dom, d, dt, charge)
+        call sweep_space(sim%plasma(s), sim%dom, d, dt, charge, count=k == sim%dom%ndim)
         sim%updates = sim%updates + int(sim%plasma(s)%nv, i8)*sim%dom%ncell
       end do
       ! Charge that landed: on a conductor it joins the body, on an insulator it stays on the face,
@@ -250,8 +250,12 @@ contains
     integer :: s
     rho = merge(sim%cfg%background, 0.0_dp, sim%ps%body == 0)
     do s = 1, size(sim%plasma)
-      call moments(sim%plasma(s), a)
-      rho = rho + sim%plasma(s)%cfg%q*a(1, :)
+      if (sim%plasma(s)%counted) then
+        rho = rho + sim%plasma(s)%cfg%q*sim%plasma(s)%density
+      else
+        call moments(sim%plasma(s), a)
+        rho = rho + sim%plasma(s)%cfg%q*a(1, :)
+      end if
     end do
   end subroutine charge_density
 

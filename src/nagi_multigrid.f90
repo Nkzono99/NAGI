@@ -329,7 +329,7 @@ contains
             call start_row(n(1), modulo(colour + l%shade + i2 + i3, 2), l%b(c + 1), l%inv(c + 1), l%x(1, i2, i3))
           else
             call relax_row(n, l%dom%ndim, modulo(colour + l%shade + i2 + i3, 2), l%b(c + 1), l%inv(c + 1), &
-                           l%g(c + 1, 1, 1), l%dom%ncell, l%x(0, i2, i3))
+                           l%g(c + 1, 1, 1), l%dom%ncell, l%x(0, i2 - 1, i3 - 1))
           end if
         end do
       end do
@@ -347,27 +347,25 @@ contains
     end do
   end subroutine start_row
 
-  !> Cells i of a row with mod(i, 2) == odd. x starts at the ghost cell of the row.
+  !> Cells i of a row with mod(i, 2) == odd. The row is x(:, 0, 0).
   pure subroutine relax_row(n, ndim, odd, b, inv, g, ncell, x)
     integer, intent(in) :: n(3), ndim, odd, ncell
     real(dp), intent(in) :: b(n(1)), inv(n(1)), g(ncell, 2, 3)
-    real(dp), intent(inout) :: x(0:*)
+    real(dp), intent(inout) :: x(0:n(1) + 1, -1:n(2), -1:*)
     real(dp) :: s
-    integer :: i, up, over
-    up = n(1) + 2
-    over = up*(n(2) + 2)
+    integer :: i
     if (ndim < 3) then
       !$omp simd private(s)
       do i = 1, n(1)
-        s = b(i) + g(i, 1, 1)*x(i - 1) + g(i, 2, 1)*x(i + 1) + g(i, 1, 2)*x(i - up) + g(i, 2, 2)*x(i + up)
-        x(i) = merge(s*inv(i), x(i), iand(i, 1) == odd)
+        s = b(i) + g(i, 1, 1)*x(i - 1, 0, 0) + g(i, 2, 1)*x(i + 1, 0, 0) + g(i, 1, 2)*x(i, -1, 0) + g(i, 2, 2)*x(i, 1, 0)
+        x(i, 0, 0) = merge(s*inv(i), x(i, 0, 0), iand(i, 1) == odd)
       end do
     else
       !$omp simd private(s)
       do i = 1, n(1)
-        s = b(i) + g(i, 1, 1)*x(i - 1) + g(i, 2, 1)*x(i + 1) + g(i, 1, 2)*x(i - up) + g(i, 2, 2)*x(i + up) &
-            + g(i, 1, 3)*x(i - over) + g(i, 2, 3)*x(i + over)
-        x(i) = merge(s*inv(i), x(i), iand(i, 1) == odd)
+        s = b(i) + g(i, 1, 1)*x(i - 1, 0, 0) + g(i, 2, 1)*x(i + 1, 0, 0) + g(i, 1, 2)*x(i, -1, 0) + g(i, 2, 2)*x(i, 1, 0) &
+            + g(i, 1, 3)*x(i, 0, -1) + g(i, 2, 3)*x(i, 0, 1)
+        x(i, 0, 0) = merge(s*inv(i), x(i, 0, 0), iand(i, 1) == odd)
       end do
     end if
   end subroutine relax_row
@@ -387,7 +385,7 @@ contains
         do i3 = w(3)*(j3 - 1) + 1, min(w(3)*j3, n(3))
           do i2 = w(2)*(j2 - 1) + 1, min(w(2)*j2, n(2))
             c = n(1)*((i2 - 1) + n(2)*(i3 - 1))
-            call add_row(n, w(1), nc(1), l%b(c + 1), l%inv(c + 1), l%g(c + 1, 1, 1), l%dom%ncell, l%x(0, i2, i3), &
+            call add_row(n, w(1), nc(1), l%b(c + 1), l%inv(c + 1), l%g(c + 1, 1, 1), l%dom%ncell, l%x(0, i2 - 1, i3 - 1), &
                          coarse(1, j2, j3))
           end do
         end do
@@ -397,18 +395,16 @@ contains
 
   pure subroutine add_row(n, w, nc, b, inv, g, ncell, x, coarse)
     integer, intent(in) :: n(3), w, nc, ncell
-    real(dp), intent(in) :: b(n(1)), inv(n(1)), g(ncell, 2, 3), x(0:*)
+    real(dp), intent(in) :: b(n(1)), inv(n(1)), g(ncell, 2, 3), x(0:n(1) + 1, -1:n(2), -1:*)
     real(dp), intent(inout) :: coarse(nc)
     real(dp) :: rest(n(1) + 1)
-    integer :: i, up, over
-    up = n(1) + 2
-    over = up*(n(2) + 2)
+    integer :: i
     !$omp simd
     do i = 1, n(1)
       rest(i) = 0
-      if (inv(i) > 0) rest(i) = b(i) - x(i)/inv(i) + g(i, 1, 1)*x(i - 1) + g(i, 2, 1)*x(i + 1) &
-                                + g(i, 1, 2)*x(i - up) + g(i, 2, 2)*x(i + up) &
-                                + g(i, 1, 3)*x(i - over) + g(i, 2, 3)*x(i + over)
+      if (inv(i) > 0) rest(i) = b(i) - x(i, 0, 0)/inv(i) + g(i, 1, 1)*x(i - 1, 0, 0) + g(i, 2, 1)*x(i + 1, 0, 0) &
+                                + g(i, 1, 2)*x(i, -1, 0) + g(i, 2, 2)*x(i, 1, 0) &
+                                + g(i, 1, 3)*x(i, 0, -1) + g(i, 2, 3)*x(i, 0, 1)
     end do
     if (w == 1) then
       coarse = coarse + rest(:nc)
