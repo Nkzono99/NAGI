@@ -7,7 +7,7 @@
 #SBATCH -o logs/%x.%j.out
 #SBATCH -e logs/%x.%j.err
 #============ Shell Script ============
-# Speed on whole nodes. Submit from the repository root, with 14 ranks of 8 cores for each node:
+# Speed on whole nodes of 112 cores. Submit from the repository root, e.g. with 14 ranks of 8 cores per node:
 #   sbatch --rsc p=56:t=8:c=8 bench/nodes.sbatch 4 [EXECUTABLE [MORE_INPUTS...]]
 set -uo pipefail
 nodes=$1
@@ -18,7 +18,7 @@ dir=$PWD/logs/nodes.$SLURM_JOB_ID
 for f in "$@"; do cp "$f" "$dir/"; done
 cd "$dir"
 export OMP_PLACES=cores OMP_PROC_BIND=close KMP_AFFINITY=noverbose
-echo "nodes $nodes: $SLURM_JOB_NODELIST, ranks $SLURM_NTASKS"
+echo "nodes $nodes: $SLURM_JOB_NODELIST, $SLURM_NTASKS ranks, $OMP_NUM_THREADS threads each"
 for k in 1 2; do
   for f in *.toml; do
     timeout 100 srun "$exe" "$f" > log 2>&1

@@ -15,4 +15,5 @@ First version.
 - MPI over space and OpenMP inside a rank, which works on the lines that have arrived while others travel;
   checkpoints that restart on another number of ranks.
 - Ranks and threads share the cells outside the bodies, and only those cells hold a distribution.
+- One rank per node writes and reads its part of a checkpoint.
 - `.npy` and CSV output, the `nagi` Python package (reader, plots, templates) and a runops adapter.

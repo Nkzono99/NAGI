@@ -120,7 +120,7 @@ contains
   ! ---- arrays over all cells, written and read by all ranks ----------
 
   ! One rank of each node moves a contiguous part of the file; the others send it their cells or get them
-  ! from it. (Collective MPI-IO from several nodes took up to minutes for a few hundred MB on Lustre.)
+  ! from it. (Collective MPI-IO from two nodes took 2 to 60 times as long on the same Lustre storage target.)
 
   !> a(1:nlead, slot(cell)) -> one file with shape (lead..., x1, x2, x3).
   subroutine write_cells(dom, path, lead, a, slot, single)

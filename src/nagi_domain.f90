@@ -190,7 +190,7 @@ contains
     if (size(cost) > 1) then
       do k = 1 + rank, size(cost), n
         call place_borders(work, dims(:, k), dom%h, border)
-        cost(k) = slowest_block(work, border, dims(:, k), dom%h, dom%periodic)
+        cost(k) = slowest_block(work, border, dims(:, k), dom%periodic)
       end do
       call MPI_Allreduce(MPI_IN_PLACE, cost, size(cost), MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
     end if
@@ -199,11 +199,12 @@ contains
     call place_borders(work, dom%dims, dom%h, dom%border)
   end subroutine cut_grid
 
-  !> Work of the block that takes longest: its cells, and those it reads from its neighbours. A line that
-  !> crosses a border with fluid on both sides costs each of the two blocks about h cells.
-  real(dp) function slowest_block(work, border, dims, h, periodic)
+  !> Work of the block that takes longest: its cells, and what it exchanges with its neighbours. Where a line
+  !> crosses a border with fluid on both sides, five values per velocity change hands, whatever the shift;
+  !> that costs the two blocks together about as much as five cells.
+  real(dp) function slowest_block(work, border, dims, periodic)
     integer(i1), intent(in) :: work(:, :, :)
-    integer, intent(in) :: border(0:, :), dims(3), h(3)
+    integer, intent(in) :: border(0:, :), dims(3)
     logical, intent(in) :: periodic(3)
     integer(i8) :: total(dims(1), dims(2), dims(3))
     integer :: block(maxval(shape(work)), 3), i, j, k, d, m, a(3), b(3), next(3)
@@ -231,8 +232,8 @@ contains
             if (work(next(1), next(2), next(3)) /= FLUID_WORK) cycle
             b = a
             b(d) = block(next(d), d)
-            total(a(1), a(2), a(3)) = total(a(1), a(2), a(3)) + h(d)*FLUID_WORK
-            total(b(1), b(2), b(3)) = total(b(1), b(2), b(3)) + h(d)*FLUID_WORK
+            total(a(1), a(2), a(3)) = total(a(1), a(2), a(3)) + 5*FLUID_WORK/2
+            total(b(1), b(2), b(3)) = total(b(1), b(2), b(3)) + 5*FLUID_WORK/2
           end do
         end do
       end do
