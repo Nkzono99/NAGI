@@ -172,6 +172,8 @@ contains
             if (cfg%emission(e)%directional) then
               cosine = -dot_product(cfg%emission(e)%direction, n)
               if (cosine <= 0) cycle
+              ! Light along a face runs between two columns of cells: take that of the body.
+              if (curved) cell(d) = cell(d) - normal
               if (shadowed(dom, x, cell, cfg%emission(e)%direction, &
                            merge(wall%surface(w) - body_surface(0), 0, curved))) cycle
             end if
