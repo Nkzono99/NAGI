@@ -81,6 +81,76 @@ def test_light_falls_on_the_smooth_body(simulate, direction):
     assert abs(rate / (1e-9 * 1.6 * (2 if direction else 2 * np.pi)) - 1) < 0.02
 
 
+@pytest.mark.parametrize("light, width", [([0.0, 1.0, 0.0], 3.0), ([0.0, -1.0, 0.0], 3.0)])
+def test_the_flat_side_of_a_cut_cylinder(simulate, light, width):
+    """A half disc: its cut is a plain face, its arc a smooth one, and both show the same width."""
+    config = scene(steps=2)
+    config["species"] = [plasma()[0] | dict(empty=True)]
+    config["body"] = [
+        dict(
+            name="probe", shape="cylinder", axis=3, center=[6.0, 5.0], radius=1.5, lower=[0.0, 5.0], upper=[12.0, 10.0]
+        )
+        | dict(material="insulator")
+    ]
+    config["grid"]["cells"] = [96, 80]
+    config["boundary"]["x2_lower"] = config["boundary"]["x2_upper"] = dict(particles="reservoir", field="potential")
+    del config["boundary"]["x2"]
+    config["emission"][0].update(flux=1e-9, direction=light)
+    r = simulate(config)
+    rate = r.surfaces["probe"].emitted["e"][-1] / r.history["time"][-1]
+    assert abs(rate / (1e-9 * width) - 1) < 0.02
+
+
+def test_periodic_images_cast_shadows(simulate):
+    """Light along the period of a row of circles reaches none of them."""
+    config = scene(steps=2)
+    config["emission"][0]["direction"] = [0.0, 1.0, 0.0]
+    assert simulate(config).surfaces["probe"].emitted["e"][-1] == 0
+
+
+def lit_rocks(cells, lower, upper, side, centers):
+    """Insulating circles lit from above; ``side`` is the condition across the light."""
+    ends = {"x1": side} if isinstance(side, str) else {"x1_lower": side, "x1_upper": side}
+    end = dict(particles="reservoir", field="potential")
+    config = scene(steps=20)
+    config.update(
+        grid=dict(cells=cells, lower=lower, upper=upper),
+        boundary=ends | dict(x2_lower=end, x2_upper=end),
+        body=[
+            dict(name=f"rock{i}", shape="sphere", center=c, radius=1.0, material="insulator")
+            for i, c in enumerate(centers)
+        ],
+        emission=[
+            dict(surface=f"rock{i}", species="e", flux=0.5, temperature=0.5, direction=[0.0, -1.0, 0.0])
+            for i in range(len(centers))
+        ],
+        output=dict(fields_every=20),
+    )
+    v = config["species"][1]
+    v.update(lower=[-1.3, -1.3], upper=[1.3, 1.3])
+    v["maxwellian"] = [dict(density=1, temperature=1)]
+    return config
+
+
+@pytest.mark.parametrize("x", [0.0, 1.4])
+def test_lit_body_next_to_a_mirror(simulate, x):
+    """Half of a symmetric scene, cut by a mirror through or just beside the body, is the whole of it."""
+    mirror = dict(particles="reflect", field="field")
+    half = simulate(lit_rocks([16, 24], [0.0, 0.0], [4.0, 6.0], mirror, [[x, 3.0]]))
+    pair = [[0.0, 3.0]] if x == 0 else [[-x, 3.0], [x, 3.0]]
+    whole = simulate(lit_rocks([32, 24], [-4.0, 0.0], [4.0, 6.0], "periodic", pair))
+    assert np.allclose(half.field("phi")[-1], whole.field("phi")[-1][16:], atol=1e-6)
+    assert np.allclose(half.field("n_e")[-1], whole.field("n_e")[-1][16:], atol=1e-6)
+
+
+def test_lit_body_next_to_the_periodic_seam(simulate):
+    """Ghost cells see the body across the seam: moving the scene around the period changes nothing."""
+    a = simulate(lit_rocks([32, 24], [0.0, 0.0], [8.0, 6.0], "periodic", [[4.0, 3.0]]))
+    b = simulate(lit_rocks([32, 24], [0.0, 0.0], [8.0, 6.0], "periodic", [[1.25, 3.0]]))
+    assert np.allclose(np.roll(a.field("phi")[-1], -11, axis=0), b.field("phi")[-1], atol=1e-6)
+    assert np.allclose(np.roll(a.field("n_e")[-1], -11, axis=0), b.field("n_e")[-1], atol=1e-6)
+
+
 def test_lit_insulating_cylinder_charges_smoothly(simulate):
     """Steps of a lit insulating circle must not charge against each other: with the light taken face
     by face, the upright ones next to the terminator went negative and the lit ones ran away."""

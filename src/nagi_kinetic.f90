@@ -144,7 +144,8 @@ contains
     type(config_t), intent(in) :: cfg
     type(domain_t), intent(in) :: dom
     integer :: k, e, d, w, side, nw
-    real(dp) :: cosine, share, n(3)
+    real(dp) :: cosine, share, x(3), n(3)
+    integer :: cell(3), normal
     logical :: curved
     allocate (p%source(count(cfg%emission%species == is)))
     k = 0
@@ -162,15 +163,17 @@ contains
         associate (wall => dom%walls(d))
           do w = 1, wall%n
             if (wall%surface(w) /= cfg%emission(e)%surface) cycle
-            call surface_normal(dom, cfg, d, w, n, curved)
+            call find_face(dom, d, w, x, cell, normal)
+            call surface_normal(dom, cfg, d, wall%surface(w), x, normal, n, curved)
             ! A face normal to d stands for the fraction n_d**2 of the smooth area behind it, which
             ! is n_d times its own area: summed over the staircase this gives the smooth surface.
-            share = max(n(d)*wall%normal(w), 0.0_dp)
+            share = max(n(d)*normal, 0.0_dp)
             cosine = 1
             if (cfg%emission(e)%directional) then
               cosine = -dot_product(cfg%emission(e)%direction, n)
               if (cosine <= 0) cycle
-              if (shadowed(dom, d, w, cfg%emission(e)%direction, curved)) cycle
+              if (shadowed(dom, x, cell, cfg%emission(e)%direction, &
+                           merge(wall%surface(w) - body_surface(0), 0, curved))) cycle
             end if
             p%source(k)%amplitude(w, d) = cfg%emission(e)%flux*cosine*share
           end do
@@ -196,51 +199,79 @@ contains
     if (flux > 0) g = g/flux
   end subroutine half_maxwellian
 
-  !> Outward normal of the surface that wall w stands for: that of the sphere or cylinder on their
-  !> curved side, that of the face itself elsewhere.
-  subroutine surface_normal(dom, cfg, d, w, n, curved)
+  !> Where wall w really is: its centre x in cells of the whole grid, the fluid cell in front of it and
+  !> its normal. Walls among the ghost cells are images across a periodic seam or a mirror.
+  subroutine find_face(dom, d, w, x, cell, normal)
+    type(domain_t), intent(in) :: dom
+    integer, intent(in) :: d, w
+    real(dp), intent(out) :: x(3)
+    integer, intent(out) :: cell(3), normal
+    integer :: face, n
+    n = dom%nglob(d)
+    face = dom%off(d) + dom%walls(d)%face(w)
+    normal = dom%walls(d)%normal(w)
+    cell = line_index(dom, d, dom%walls(d)%line(w))
+    cell(d) = face + merge(1, 0, normal > 0)
+    if (dom%periodic(d)) then
+      face = face - n*floor(real(cell(d) - 1, dp)/n)
+    else if (cell(d) < 1) then
+      face = -face
+      normal = -normal
+    else if (cell(d) > n) then
+      face = 2*n - face
+      normal = -normal
+    end if
+    cell(d) = face + merge(1, 0, normal > 0)
+    x = cell - 0.5_dp
+    x(d) = face
+  end subroutine find_face
+
+  !> Outward normal of the surface that a face stands for: that of the sphere or cylinder on their
+  !> curved side, that of the face itself elsewhere. x is the centre of the face in cells.
+  subroutine surface_normal(dom, cfg, d, surface, x, normal, n, curved)
     type(domain_t), intent(in) :: dom
     type(config_t), intent(in) :: cfg
-    integer, intent(in) :: d, w
+    integer, intent(in) :: d, surface, normal
+    real(dp), intent(in) :: x(3)
     real(dp), intent(out) :: n(3)
     logical, intent(out) :: curved
-    integer :: b, nd, idx(3)
+    real(dp) :: r(3), front(3)
+    integer :: b, nd
     curved = .false.
     n = 0
-    n(d) = dom%walls(d)%normal(w)
-    b = dom%walls(d)%surface(w) - body_surface(0)
+    n(d) = normal
+    b = surface - body_surface(0)
     if (b < 1) return
     associate (o => cfg%body(b))
       if (o%shape /= 'sphere' .and. o%shape /= 'cylinder') return
-      if (o%shape == 'cylinder' .and. o%axis == d) return      ! a flat end
       nd = dom%ndim
-      n = 0
-      idx = line_index(dom, d, dom%walls(d)%line(w))
-      n(1:nd) = dom%lo(1:nd) + (idx(1:nd) - 0.5_dp)*dom%dx(1:nd) - o%center(1:nd)
-      n(d) = dom%lo(d) + (dom%off(d) + dom%walls(d)%face(w))*dom%dx(d) - o%center(d)
-      if (o%shape == 'cylinder') n(o%axis) = 0
-      n = n/max(norm2(n), tiny(1.0_dp))
+      r = 0
+      r(1:nd) = dom%lo(1:nd) + x(1:nd)*dom%dx(1:nd) - o%center(1:nd)
+      front = r
+      front(d) = front(d) + 0.5_dp*normal*dom%dx(d)
+      if (o%shape == 'cylinder') then
+        r(o%axis) = 0
+        front(o%axis) = 0
+      end if
+      ! The cell in front of a flat end or cut is within the radius.
+      if (sum(front**2) < o%radius**2) return
+      n = r/max(norm2(r), tiny(1.0_dp))
       curved = .true.
     end associate
   end subroutine surface_normal
 
-  !> Whether a body blocks the light that reaches the centre of wall w (light travels along dir).
-  !> A curved body is convex, so the steps that stand for it cast no shadow on it.
-  logical function shadowed(dom, d, w, dir, curved)
+  !> Whether a body blocks the light that reaches the face at x (light travels along dir). Body own is
+  !> left out, as the steps that stand for a convex body cast no shadow on it; its periodic images do.
+  logical function shadowed(dom, x, cell, dir, own)
     type(domain_t), intent(in) :: dom
-    integer, intent(in) :: d, w
-    real(dp), intent(in) :: dir(3)
-    logical, intent(in) :: curved
-    real(dp) :: x(3), step(3), tnext(3), u(3)
-    integer :: idx(3), k, moves, inc(3), own
+    real(dp), intent(in) :: x(3), dir(3)
+    integer, intent(in) :: cell(3), own
+    real(dp) :: step(3), tnext(3), u(3)
+    integer :: idx(3), k, b, moves, inc(3), skip
     shadowed = .false.
     if (.not. dom%any_body) return
-    own = 0
-    if (curved) own = dom%walls(d)%surface(w) - body_surface(0)
-    idx = line_index(dom, d, dom%walls(d)%line(w))
-    idx(d) = dom%off(d) + dom%walls(d)%face(w) + merge(1, 0, dom%walls(d)%normal(w) > 0)  ! the fluid cell
-    x = idx - 0.5_dp
-    x(d) = dom%off(d) + dom%walls(d)%face(w)
+    idx = cell
+    skip = own
     u = -dir/dom%dx                       ! towards the source, in cells
     u(dom%ndim + 1:3) = 0
     do k = 1, 3
@@ -267,9 +298,10 @@ contains
       if (idx(k) < 1 .or. idx(k) > dom%nglob(k)) then
         if (.not. dom%periodic(k)) return
         idx(k) = modulo(idx(k) - 1, dom%nglob(k)) + 1
+        skip = 0
       end if
-      k = dom%solid(idx(1), idx(2), idx(3))
-      if (k /= 0 .and. k /= own) then
+      b = dom%solid(idx(1), idx(2), idx(3))
+      if (b /= 0 .and. b /= skip) then
         shadowed = .true.
         return
       end if
