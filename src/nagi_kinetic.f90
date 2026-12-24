@@ -315,12 +315,12 @@ contains
     real(dp), intent(in) :: coef(spaced(p%nv), NCOEF), below(p%nv, *), above(p%nv, *)
     real(dp), intent(inout) :: gain(:, :), give(:, :)
     real(dp), intent(inout) :: q(ldq, 0:*), moved(ldq, 0:*)     ! workspace
-    integer :: n, h, v0, m, i, j, k, c0, st, r, g0, g1, r0, r1, i0, i1, nloc, s, col
+    integer :: n, h, v0, m, i, j, k, c0, st, r, g0, g1, r0, r1, i0, i1, nloc, far
     integer :: up, down, first, last, inflow, outflow          ! the ends as the current velocities see them
     logical :: forward
     real(dp) :: pin(ldq), pout(ldq), total
     integer :: jin(ldq)
-    integer :: src(-2:dom%n(d) + 2), dst(dom%n(d)), in_lo, in_hi, out_lo, out_hi
+    integer :: src(-2 - dom%h(d):dom%n(d) + 2), dst(dom%n(d)), in_lo, in_hi, out_lo, out_hi
     n = dom%n(d)
     h = dom%h(d)
     st = dom%stride(d)
@@ -354,8 +354,7 @@ contains
           call extrapolate(m, q(1, h + wall%b(r)), q(1, h + max(wall%b(r) - 1, wall%a(r))), &
                            q(1, out_hi), q(1, out_hi + 1))
         end if
-        ! Velocities of one direction go together; those that travel more whole cells than others
-        ! are first moved to their places.
+        ! Velocities of one direction go together.
         g0 = 1
         do while (g0 <= m)
           g1 = g0
@@ -381,30 +380,13 @@ contains
           end do
           jin(g0:g1) = -1
           if (up /= 0) jin(g0:g1) = min(first - 1 + shift(v0 + g0:v0 + g1), nloc)
-          s = shift(v0 + g0)
-          if (all(shift(v0 + g0:v0 + g1) == s)) then
-            do k = -2, nloc + 2
-              src(k) = column(k - s)
-            end do
-            call advect_run(g1 - g0 + 1, nloc, q(g0, 0), ldq, src, coef(v0 + g0, 1), size(coef, 1), p%limiter, jin(g0), &
-                            p%f(v0 + g0, 1), p%lead, dst, pin(g0), pout(g0))
-          else
-            r0 = g0
-            do while (r0 <= g1)
-              r1 = last_alike(r0, g1)
-              do k = -2, nloc + 2
-                col = column(k - shift(v0 + r0))
-                !$omp simd
-                do i = r0, r1
-                  moved(i, k + 2) = q(i, col)
-                end do
-              end do
-              r0 = r1 + 1
-            end do
-            src(-2:nloc + 2) = [(k + 2, k=-2, nloc + 2)]
-            call advect_run(g1 - g0 + 1, nloc, moved(g0, 0), ldq, src, coef(v0 + g0, 1), size(coef, 1), p%limiter, jin(g0), &
-                            p%f(v0 + g0, 1), p%lead, dst, pin(g0), pout(g0))
-          end if
+          far = maxval(shift(v0 + g0:v0 + g1))
+          do k = -2 - far, nloc + 2
+            src(k) = column(k)
+          end do
+          call advect_columns(g1 - g0 + 1, nloc, far, q(g0, 0), ldq, src(-2 - far), shift(v0 + g0:v0 + g1), &
+                              coef(v0 + g0, 1), size(coef, 1), p%limiter, jin(g0), p%f(v0 + g0, 1), p%lead, dst, &
+                              pin(g0), pout(g0), moved, ldq)
           if (up /= 0) then
             if (wall%owned(up)) then
               total = 0

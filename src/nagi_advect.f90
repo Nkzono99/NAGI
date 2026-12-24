@@ -8,19 +8,61 @@
 !> Tanaka et al. (2017) use them for one-stage schemes, and the flux in [0, upwind content],
 !> which keeps f >= 0. Every face value is subtracted from one cell and added to the next,
 !> so the sum changes only through the ends.
+!>
+!> With LIMIT_MP the work is done by nagi_vector.c on CPUs with AVX-512, and by the code here on others.
 module nagi_advect
   use nagi_base, only: dp
+  use, intrinsic :: iso_c_binding, only: c_int, c_long, c_double
   implicit none
   private
-  public :: LIMIT_NONE, LIMIT_POSITIVE, LIMIT_MP, NCOEF
-  public :: shift_coefs, advect_run, advect_line, advect_lines, advect_block
+  public :: LIMIT_NONE, LIMIT_POSITIVE, LIMIT_MP, NCOEF, allow_vector
+  public :: shift_coefs, advect_columns, advect_line, advect_lines, advect_block, has_vector
 
   integer, parameter :: LIMIT_NONE = 0, LIMIT_POSITIVE = 1, LIMIT_MP = 2
   integer, parameter :: NCOEF = 7
   integer, parameter :: ZERO_COLUMN = 0
   integer, parameter :: PAD = 8                    ! loops along a line run to a multiple of this
 
+  logical :: allow_vector = .true.                 ! .false. for the code here on any CPU (the test compares)
+
+  interface
+    pure integer(c_int) function nagi_vector_width() bind(c)
+      import :: c_int
+    end function nagi_vector_width
+    subroutine nagi_vector_run(m, n, far, q, ldq, src, s, c, ldc, jin, out, ldo, dst, pin, pout) bind(c)
+      import :: c_int, c_long, c_double
+      integer(c_int), value :: m, n, far
+      integer(c_long), value :: ldq, ldc, ldo
+      real(c_double), intent(in) :: q(*), c(*)
+      integer(c_int), intent(in) :: src(*), s(*), jin(*), dst(*)
+      real(c_double), intent(inout) :: out(*), pin(*), pout(*)
+    end subroutine nagi_vector_run
+    subroutine nagi_vector_block(m, n, f, ldf, sgn, s, c, ldc, q) bind(c)
+      import :: c_int, c_long, c_double
+      integer(c_int), value :: m, n
+      integer(c_long), value :: ldf, ldc
+      real(c_double), intent(inout) :: f(*), q(*)
+      integer(c_int), intent(in) :: sgn(*), s(*)
+      real(c_double), intent(in) :: c(*)
+    end subroutine nagi_vector_block
+    subroutine nagi_vector_lines(n, m, f, sgn, s, c, ldc) bind(c)
+      import :: c_int, c_long, c_double
+      integer(c_int), value :: n, m
+      integer(c_long), value :: ldc
+      real(c_double), intent(inout) :: f(*)
+      integer(c_int), intent(in) :: sgn(*), s(*)
+      real(c_double), intent(in) :: c(*)
+    end subroutine nagi_vector_lines
+  end interface
+
 contains
+
+  !> Whether nagi_vector.c does the work for this limiter.
+  pure logical function has_vector(limiter)
+    integer, intent(in) :: limiter
+    has_vector = allow_vector .and. limiter == LIMIT_MP
+    if (has_vector) has_vector = nagi_vector_width() > 0
+  end function has_vector
 
   !> For distances D (cells, signed): direction, integer shift, and
   !> c = (fraction a, bound on the upwind slope, weights of the cells -2..2 around the upwind cell).
@@ -135,6 +177,42 @@ contains
     end select
   end subroutine face_flux
 
+  !> Advance n cells for m values side by side that share the direction. Value i travels s(i) <= far whole
+  !> cells and a fraction. Positions run downstream: src(k) is the column of q that stands at position k
+  !> before the shift (k = -2-far..n+2), the rest is as in advect_run. moved(ldm, 0:n+4) is workspace.
+  subroutine advect_columns(m, n, far, q, ldq, src, s, c, ldc, limiter, jin, out, ldo, dst, pin, pout, moved, ldm)
+    integer, intent(in) :: m, n, far, ldq, src(-2 - far:n + 2), s(m), ldc, limiter, jin(m), ldo, dst(n), ldm
+    real(dp), intent(in) :: q(ldq, 0:*), c(ldc, NCOEF)
+    real(dp), intent(inout) :: out(ldo, *), moved(ldm, 0:n + 4)
+    real(dp), intent(out) :: pin(m), pout(m)
+    integer :: i, k, r0, r1, col
+    if (has_vector(limiter)) then
+      call nagi_vector_run(m, n, far, q, int(ldq, c_long), src, s, c, int(ldc, c_long), jin, out, int(ldo, c_long), dst, &
+                           pin, pout)
+    else if (all(s == s(1))) then
+      call advect_run(m, n, q, ldq, src(-2 - s(1)), c, ldc, limiter, jin, out, ldo, dst, pin, pout)
+    else
+      ! Those that travel more whole cells than others are first moved to their places.
+      r0 = 1
+      do while (r0 <= m)
+        r1 = r0
+        do while (r1 < m)
+          if (s(r1 + 1) /= s(r0)) exit
+          r1 = r1 + 1
+        end do
+        do k = -2, n + 2
+          col = src(k - s(r0))
+          !$omp simd
+          do i = r0, r1
+            moved(i, k + 2) = q(i, col)
+          end do
+        end do
+        r0 = r1 + 1
+      end do
+      call advect_run(m, n, moved, ldm, [(k, k=0, n + 4)], c, ldc, limiter, jin, out, ldo, dst, pin, pout)
+    end if
+  end subroutine advect_columns
+
   !> Advance n cells for m values side by side that share direction and integer shift.
   !> Positions run downstream. src(k) is the column of q that reaches position k (k = -2..n+2),
   !> dst(k) the column of out for position k. For value i, faces 0..jin(i) take their content from an
@@ -210,6 +288,10 @@ contains
     real(dp) :: c(n + PAD, NCOEF), cc(m, NCOEF)
     integer :: sgn(m), s(m), i, j, j0, k, l, lines, faces, i0, i1
     call shift_coefs(m, d, sgn, s, cc, m)
+    if (has_vector(limiter)) then
+      call nagi_vector_lines(n, m, f, sgn, s, cc, int(m, c_long))
+      return
+    end if
     ! Faces 0..n, and on to whole vectors: zeros follow the line.
     faces = PAD*(n/PAD + 1)
     do j0 = 0, m - 1, BATCH
@@ -277,6 +359,11 @@ contains
     real(dp), intent(in) :: d(m)
     real(dp) :: c(m, NCOEF), pin(m), pout(m)
     integer :: sgn(m), s(m), src(-2:n + 2), dst(n), jin(m), i, j, r0, r1, k
+    call shift_coefs(m, d, sgn, s, c, m)
+    if (has_vector(limiter)) then
+      call nagi_vector_block(m, n, f, int(ldf, c_long), sgn, s, c, int(m, c_long), q)
+      return
+    end if
     q(:, ZERO_COLUMN) = 0.0_dp
     do j = 1, n
       !$omp simd
@@ -284,7 +371,6 @@ contains
         q(i, j) = f(i, j)
       end do
     end do
-    call shift_coefs(m, d, sgn, s, c, m)
     jin = -1
     r0 = 1
     do while (r0 <= m)

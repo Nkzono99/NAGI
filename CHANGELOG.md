@@ -10,5 +10,6 @@ First version.
 - Insulating bodies that keep charge where it lands, driven and floating conductors, lit emission with shadows.
 - Spheres and cylinders emit as the smooth surface, not as the steps of the grid, and as insulators share the charge
   that lands on neighbouring steps.
+- Advection kernels written with AVX-512 instructions, and in Fortran for other CPUs.
 - MPI over space and OpenMP inside a rank; checkpoints that restart on another number of ranks.
 - `.npy` and CSV output, the `nagi` Python package (reader, plots, templates) and a runops adapter.

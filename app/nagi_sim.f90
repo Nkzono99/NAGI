@@ -10,9 +10,16 @@ program nagi_sim
   type(simulation_t), allocatable :: sim
   character(PATH_LEN) :: arg, path
   logical :: resume, check, version
+  interface
+    subroutine nagi_flush_tiny() bind(c)            ! in nagi_vector.c
+    end subroutine nagi_flush_tiny
+  end interface
   call MPI_Init_thread(MPI_THREAD_FUNNELED, provided, ierr)
   call MPI_Comm_rank(MPI_COMM_WORLD, rank, ierr)
   call MPI_Comm_size(MPI_COMM_WORLD, nranks, ierr)
+  !$omp parallel
+  call nagi_flush_tiny()
+  !$omp end parallel
   path = ''
   resume = .false.
   check = .false.

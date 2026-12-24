@@ -19,9 +19,13 @@
 - **入力の key を足すときは**、`nagi_config` の `only(...)` の一覧、`docs/input.md`、雛形、テストを一緒に直す。知らない key で止まるのは
   意図した動作である。
 - **checkpoint の中身を変えたら版を上げる。** 2 つの置き場に交互に書き、`state.txt` を最後に書くのは、書く途中で止まっても前のものを残すため。
+- **制限関数つきの移流（`LIMIT_MP`）は核が 2 つある。** AVX-512 の無い CPU と debug の build では `nagi_advect` の Fortran、ほかは
+  `nagi_vector.c` が動く。式を変えるときは両方を変える。`test-advect` が、乱数の 3000 通りで両者を比べる。
+- **`nagi_vector.c` の速さは計算ノードで測る。** 命令の並べ方で 1.5 倍変わり、CPU の世代でも違う（Ice Lake で速い並べ方が
+  Sapphire Rapids では遅かった）。
 - `associate` に文字列の式を書かない（GCC 8 で壊れる）。`findloc` は使わず `first_true` を使う。
 
 ## モジュール
 
-`nagi_base`（種別、エラー）→ `nagi_advect`（1 次元の移流）→ `nagi_config`（入力）→ `nagi_domain`（分割、物体、壁）→
+`nagi_base`（種別、エラー）→ `nagi_advect`（1 次元の移流。AVX-512 の核は `nagi_vector.c`）→ `nagi_config`（入力）→ `nagi_domain`（分割、物体、壁）→
 `nagi_kinetic`（空間・速度の移流、放出、モーメント）、`nagi_poisson`（電場）→ `nagi_skin`（曲面の絶縁体の電荷の分け合い）→ `nagi_output` → `nagi_simulation`（時間の進行、checkpoint）。

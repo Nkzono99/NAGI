@@ -21,7 +21,7 @@
 
 ## インストール
 
-MPI の Fortran コンパイラ（Intel `mpiifx` と GNU Fortran で確認）と [fpm](https://fpm.fortran-lang.org/) が要ります。
+MPI の Fortran コンパイラ（Intel `mpiifx` と GNU Fortran で確認）、C コンパイラ、[fpm](https://fpm.fortran-lang.org/) が要ります。
 
 ```bash
 scripts/build.sh                                  # build/release/bin/nagi-sim
@@ -29,8 +29,9 @@ PREFIX=$HOME/.local scripts/build.sh install      # PREFIX/bin/nagi-sim
 pip install .                                     # Python の nagi（読み込み、図、adapter）
 ```
 
-最適化の設定は、コンパイラと build する機械の CPU に合わせて選びます。Intel の ifx がいちばん速く（[比較](docs/verification.md#コンパイラ)）、
-あればそれを使います。コンパイラは `FC`、CPU の種類は `ARCH`（Intel では `-x`、GNU では `-march` の値）で変えられます。
+最適化の設定は、コンパイラと build する機械の CPU に合わせて選びます。AVX-512 のある CPU では、移流を手書きの AVX-512 の核で解き、
+無い CPU では Fortran の核で解きます。Intel の ifx がいちばん速く（[比較](docs/verification.md#コンパイラ)）、あればそれを使います。
+コンパイラは `FC` と `CC`、CPU の種類は `ARCH`（Intel では `-x`、GNU では `-march` の値）で変えられます。
 計算する機械の CPU が build する機械と違うときは、`ARCH` を計算する機械に合わせてください。
 
 ## 使い方
@@ -46,7 +47,7 @@ nagi plot output                 # 図
 並列では `OMP_NUM_THREADS=8 mpiexec -n 4 nagi-sim nagi.toml` のように起動します。rank どうしが同じコアを共有すると
 100 倍以上遅くなるので、コアの割り当てを確かめてください。Intel MPI では `I_MPI_PIN_DOMAIN` に rank あたりの論理 CPU の数を渡します。
 ハイパースレッドが 2 本ある機械で 8 thread なら `I_MPI_PIN_DOMAIN=16:compact` です（`omp` と書くと 4 コアに 8 thread が載ります）。
-rank あたり 2〜16 thread なら速さはほぼ同じで、1 thread と 32 thread は 1 割ほど遅くなりました（32 コア）。
+rank あたり 2〜16 thread なら速さの差は 1 割以内で、1 thread と 32 thread は 1〜2 割遅くなりました（32 コア）。
 途中で止まった計算は `nagi-sim nagi.toml --resume` で続きから進みます。
 
 ## 文書

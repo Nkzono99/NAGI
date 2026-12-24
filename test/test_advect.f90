@@ -5,14 +5,22 @@ program test_advect
   implicit none
   real(dp), parameter :: pi = acos(-1.0_dp)
   integer, parameter :: limiters(3) = [LIMIT_NONE, LIMIT_POSITIVE, LIMIT_MP]
-  integer :: k
-  do k = 1, size(limiters)
-    call whole_cells(limiters(k))
-    call order(limiters(k))
-    call conservation(limiters(k))
-    call block_matches_line(limiters(k))
+  integer :: k, pass
+  ! Twice where nagi_vector.c is in use: with it and without.
+  do pass = 1, 2
+    allow_vector = pass == 1
+    if (pass == 1 .and. .not. has_vector(LIMIT_MP)) cycle
+    print '(2a)', merge('AVX-512', 'Fortran', allow_vector), ' kernels'
+    do k = 1, size(limiters)
+      call whole_cells(limiters(k))
+      call order(limiters(k))
+      call conservation(limiters(k))
+      call block_matches_line(limiters(k))
+    end do
+    call square_wave()
   end do
-  call square_wave()
+  allow_vector = .true.
+  if (has_vector(LIMIT_MP)) call kernels_agree()
   print '(a)', 'test_advect: all checks passed'
 contains
   subroutine check(ok, what)
@@ -100,6 +108,70 @@ contains
     end do
     call check(all(g(m + 1:, :) == f(m + 1:, :)), 'block leaves its neighbours alone')
   end subroutine block_matches_line
+
+  !> The two versions give the same up to rounding, for random data, sizes, shifts and inflow.
+  subroutine kernels_agree()
+    integer, parameter :: ld = 45
+    real(dp) :: f(ld, ld), g(ld, ld), h(ld, ld), d(ld), work(ld*(ld + 1)), c(ld, NCOEF), r(4), reach
+    real(dp) :: q(ld, 0:2*ld), moved(ld, 0:ld + 4), pin(ld, 2), pout(ld, 2)
+    real(dp), parameter :: eps = 1.0e-14_dp
+    integer :: m, n, i, k, trial, sgn(ld), s(ld), jin(ld), far, src(-ld:ld + 2), dst(ld)
+    do trial = 1, 3000
+      call random_number(r)
+      m = 1 + int(r(1)*(ld - 1))
+      n = 1 + int(r(2)*(ld - 1))
+      reach = 10.0_dp**(3*r(3) - 1)                ! farthest shift, 0.1 to 100 cells
+      call random_number(f)
+      if (r(4) < 0.5_dp) f = f**20                 ! steep, so that every bound acts
+      if (r(4) < 0.25_dp) f = merge(f, 0.0_dp, f > 1.0e-3_dp)
+      call random_number(d)
+      d = (2*d - 1)*reach
+      if (r(3) < 0.5_dp) d = d(1) + 0.1_dp*d       ! mostly alike, as in a run
+
+      ! f(n, m), contiguous
+      g = f
+      h = f
+      call advect_lines(g, n, m, d, LIMIT_MP)
+      allow_vector = .false.
+      call advect_lines(h, n, m, d, LIMIT_MP)
+      allow_vector = .true.
+      call check(maxval(abs(g - h)) < eps, 'lines, AVX-512 against Fortran')
+      call check(minval(g) >= 0, 'lines, AVX-512: positivity')
+
+      g = f
+      h = f
+      call advect_block(g, ld, m, n, d, LIMIT_MP, work)
+      allow_vector = .false.
+      call advect_block(h, ld, m, n, d, LIMIT_MP, work)
+      allow_vector = .true.
+      call check(maxval(abs(g - h)) < eps, 'block, AVX-512 against Fortran')
+
+      ! Columns with inflow over the first cells of some values.
+      d = mod(abs(d), 8.0_dp)
+      call shift_coefs(m, d, sgn, s, c, ld)
+      far = maxval(s(:m))
+      call random_number(q)
+      q = q**4
+      src(-2 - far:n + 2) = [(k + 2 + far, k=-2 - far, n + 2)]
+      dst(:n) = [(n + 1 - k, k=1, n)]
+      jin = -1
+      if (r(1) < 0.7_dp) jin(:m) = min(s(:m) + mod(trial, 3) - 1, n)
+      g = f
+      h = f
+      do i = 1, 2
+        allow_vector = i == 1
+        if (allow_vector) call advect_columns(m, n, far, q, ld, src(-2 - far), s, c, ld, LIMIT_MP, jin, g, ld, dst, &
+                                              pin(1, 1), pout(1, 1), moved, ld)
+        if (.not. allow_vector) call advect_columns(m, n, far, q, ld, src(-2 - far), s, c, ld, LIMIT_MP, jin, h, ld, dst, &
+                                                    pin(1, 2), pout(1, 2), moved, ld)
+      end do
+      allow_vector = .true.
+      call check(maxval(abs(g - h)) < eps, 'columns, AVX-512 against Fortran')
+      call check(maxval(abs(pin(:m, 1) - pin(:m, 2))) < eps .and. maxval(abs(pout(:m, 1) - pout(:m, 2))) < eps, &
+                 'columns, AVX-512 against Fortran: flux through the ends')
+    end do
+    print '(a)', '  3000 random cases: both kernels agree'
+  end subroutine kernels_agree
 
   !> A square wave stays within its bounds.
   subroutine square_wave()
