@@ -6,7 +6,8 @@
 #   FC       MPI compiler wrapper (default: mpiifx, else mpiifort, else mpifort, else mpif90)
 #   PROFILE  release (default) or debug
 #   PREFIX   for install (default: the repository, so bin/nagi-sim)
-#   ARCH     x86 target for Intel compilers (default CORE-AVX512), or -march value for GNU
+#   ARCH     CPU to build for: the value of -x for Intel compilers, of -march for GNU (default: this
+#            machine; set it if the machine that runs the program is another kind)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 action="${1:-build}"
@@ -19,6 +20,17 @@ if [[ -z "${FC:-}" || "${FC}" == f77 || "${FC}" == ifort || "${FC}" == ifx || "$
 fi
 [[ -n "$FC" ]] || { echo "no MPI Fortran compiler found; load an MPI module or set FC" >&2; exit 1; }
 profile="${PROFILE:-release}"
+cpu_has() { grep -qw "$1" /proc/cpuinfo 2>/dev/null; }
+# Whether the compiler knows these options and says nothing against them.
+accepts() {
+  local dir said
+  dir="$(mktemp -d)"
+  echo end > "$dir/a.f90"
+  said="$("$FC" "$@" -c "$dir/a.f90" -o "$dir/a.o" 2>&1)" && [[ -z "$said" ]]
+  local known=$?
+  rm -r "$dir"
+  return $known
+}
 # Ask the wrapper which compiler it calls.
 version="$("$FC" --version 2>/dev/null || true)"
 case "$version" in
@@ -27,8 +39,20 @@ case "$version" in
     if [[ "$profile" == debug ]]; then
       flags="$base -O0 -g -traceback -check all,noarg_temp_created,nouninit -fpe0 -ftz"
     else
-      flags="$base -O3 -x${ARCH:-CORE-AVX512} -qopt-zmm-usage=high -fp-model precise -ftz -g -traceback"
-      [[ "$version" == *IFX* || "$version" == *ifx* ]] || flags="$flags -no-prec-div"
+      # Programs built with -x stop on CPUs of other makers; -march does not check.
+      if [[ -n "${ARCH:-}" ]]; then target="-x$ARCH"
+      elif cpu_has avx512f && cpu_has GenuineIntel; then target="-xCORE-AVX512"
+      elif cpu_has avx512f; then target="-march=skylake-avx512"
+      else target="-march=core-avx2"; fi
+      flags="$base -O3 $target -qopt-zmm-usage=high -fp-model precise -ftz -g -traceback"
+      if [[ "$version" == *IFX* || "$version" == *ifx* ]]; then
+        # "precise" keeps the order of operations but also turns off multiply-add; ifort uses it anyway.
+        fma="-mllvm -fp-contract=fast"
+        # shellcheck disable=SC2086
+        if accepts $fma; then flags="$flags $fma"; fi
+      else
+        flags="$flags -no-prec-div"
+      fi
     fi ;;
   *)
     base="-cpp -fopenmp -ffree-line-length-none"
@@ -36,6 +60,8 @@ case "$version" in
       flags="$base -O0 -g -fbacktrace -fcheck=all -ffpe-trap=invalid,zero,overflow"
     else
       flags="$base -O3 -march=${ARCH:-native} -fno-math-errno -fno-trapping-math -g"
+      # GNU uses half of an AVX-512 register unless told otherwise.
+      if accepts -mprefer-vector-width=512; then flags="$flags -mprefer-vector-width=512"; fi
     fi ;;
 esac
 omp="-qopenmp"; [[ "$flags" == *-fopenmp* ]] && omp="-fopenmp"

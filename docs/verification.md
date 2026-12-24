@@ -41,7 +41,8 @@
 |---|---|
 | Intel ifx 2023.2 + Intel MPI、`release` | 全テスト |
 | 同、`debug`（実行時検査つき） | 全テスト |
-| GNU Fortran 8.5 + Intel MPI、`release` | 全テスト。1D1V の例題は ifx と 8 桁一致し、速さは約 1/7 |
+| GNU Fortran 8.5 + Intel MPI、`release` | 全テスト。1D1V の例題の電場のエネルギーは ifx と 9 桁一致 |
+| Intel ifx 2023.2、AVX2 だけを使う設定、`release` | 全テスト |
 
 ## 速さ
 
@@ -58,5 +59,22 @@ KUDPC camphor の 1 node（Intel Xeon Max 9480）で、周期の箱の波を 5 s
 
 物体と放出のある 2D2V の例題（`nagi init probe_2d2v`、8 × 10⁷ セル）は、初めの 150 step が出力なしの 32 コア（4 × 8）で 11.3 秒
 （3 回の中央値）かかり、うち電場は 21% でした。
+
+### コンパイラ
+
+太陽風と光電子のある円柱（2D2V、3 粒子種、48 step、出力なし）を、32 コア（4 × 8）で解いた時間です。2 回の速い方を示します。
+
+| コンパイラ | 時間 |
+|---|---|
+| Intel ifx 2023.2（`scripts/build.sh` の既定） | 7.2 秒 |
+| 同、積和命令（FMA）なし | 7.6 秒 |
+| 同、AVX2 まで（AVX-512 の無い CPU 向け） | 8.9 秒 |
+| Intel ifx 2025.0 | 7.2 秒 |
+| Intel ifort 2023.2 | 7.2 秒 |
+| GNU Fortran 8.5、12.2 | 11.0 秒、11.2 秒 |
+
+GNU は `-mprefer-vector-width=512` が無いと 14.1 秒でした。2D3V と 3D3V の周期の箱では、GNU 12.2 と ifx の差は 1 割ほどです。
+ifx に計算の順序の入れ替えまで許しても（`-fp-model fast=1`）7.2 秒で、変わりません。NVIDIA の nvfortran 25.1 では、依存する
+toml-f の build がコンパイラの内部エラーで止まります。
 
 複数の node での速さは測っていません。
