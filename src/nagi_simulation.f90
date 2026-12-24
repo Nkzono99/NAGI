@@ -10,6 +10,7 @@ module nagi_simulation
   use nagi_domain
   use nagi_kinetic
   use nagi_poisson
+  use nagi_skin
   use nagi_output
   !$ use omp_lib, only: omp_get_max_threads
   implicit none
@@ -26,6 +27,7 @@ module nagi_simulation
     type(poisson_t) :: ps
     type(kick_t), allocatable :: plan(:)
     type(face_array_t) :: sigma(3)             ! charge per area kept on faces
+    type(skin_t) :: skin                       ! faces that share it
     real(dp), allocatable :: q_body(:)         ! charge on each body
     real(dp), allocatable :: number0(:)        ! particles at the start
     real(dp), allocatable :: e(:, :)
@@ -69,6 +71,7 @@ contains
       allocate (sim%sigma(d)%a(0:sim%dom%n(d), sim%dom%nline(d)))
       sim%sigma(d)%a = 0
     end do
+    call init_skin(sim%skin, sim%dom, cfg)
     allocate (sim%q_body(size(cfg%body)), sim%e(3, sim%dom%ncell))
     sim%q_body = 0
     sim%e = 0
@@ -230,11 +233,13 @@ contains
         sim%q_body = sim%q_body + total
       end if
       if (kept) then
+        call take_charge(sim%skin, sim%dom, d, charge)
         call sync_faces(sim%dom, d, charge)
         sim%sigma(d)%a = sim%sigma(d)%a + charge
       end if
       deallocate (charge)
     end do
+    call share_charge(sim%skin, sim%dom, sim%sigma)
     sim%seconds(T_SPACE) = sim%seconds(T_SPACE) + wall_time() - t0
   end subroutine move_space
 

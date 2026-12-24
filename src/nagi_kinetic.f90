@@ -201,67 +201,6 @@ contains
     if (flux > 0) g = g/flux
   end subroutine half_maxwellian
 
-  !> Where wall w really is: its centre x in cells of the whole grid, the fluid cell in front of it and
-  !> its normal. Walls among the ghost cells are images across a periodic seam or a mirror.
-  subroutine find_face(dom, d, w, x, cell, normal)
-    type(domain_t), intent(in) :: dom
-    integer, intent(in) :: d, w
-    real(dp), intent(out) :: x(3)
-    integer, intent(out) :: cell(3), normal
-    integer :: face, n
-    n = dom%nglob(d)
-    face = dom%off(d) + dom%walls(d)%face(w)
-    normal = dom%walls(d)%normal(w)
-    cell = line_index(dom, d, dom%walls(d)%line(w))
-    cell(d) = face + merge(1, 0, normal > 0)
-    if (dom%periodic(d)) then
-      face = face - n*floor(real(cell(d) - 1, dp)/n)
-    else if (cell(d) < 1) then
-      face = -face
-      normal = -normal
-    else if (cell(d) > n) then
-      face = 2*n - face
-      normal = -normal
-    end if
-    cell(d) = face + merge(1, 0, normal > 0)
-    x = cell - 0.5_dp
-    x(d) = face
-  end subroutine find_face
-
-  !> Outward normal of the surface that a face stands for: that of the sphere or cylinder on their
-  !> curved side, that of the face itself elsewhere. x is the centre of the face in cells.
-  subroutine surface_normal(dom, cfg, d, surface, x, normal, n, curved)
-    type(domain_t), intent(in) :: dom
-    type(config_t), intent(in) :: cfg
-    integer, intent(in) :: d, surface, normal
-    real(dp), intent(in) :: x(3)
-    real(dp), intent(out) :: n(3)
-    logical, intent(out) :: curved
-    real(dp) :: r(3), front(3)
-    integer :: b, nd
-    curved = .false.
-    n = 0
-    n(d) = normal
-    b = surface - body_surface(0)
-    if (b < 1) return
-    associate (o => cfg%body(b))
-      if (o%shape /= 'sphere' .and. o%shape /= 'cylinder') return
-      nd = dom%ndim
-      r = 0
-      r(1:nd) = dom%lo(1:nd) + x(1:nd)*dom%dx(1:nd) - o%center(1:nd)
-      front = r
-      front(d) = front(d) + 0.5_dp*normal*dom%dx(d)
-      if (o%shape == 'cylinder') then
-        r(o%axis) = 0
-        front(o%axis) = 0
-      end if
-      ! The cell in front of a flat end or cut is within the radius.
-      if (sum(front**2) < o%radius**2) return
-      n = r/max(norm2(r), tiny(1.0_dp))
-      curved = .true.
-    end associate
-  end subroutine surface_normal
-
   !> Whether a body blocks the light that reaches the face at x (light travels along dir). Body own is
   !> left out, as the steps that stand for a convex body cast no shadow on it; its periodic images do.
   logical function shadowed(dom, x, cell, dir, own)

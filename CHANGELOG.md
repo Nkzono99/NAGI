@@ -8,6 +8,7 @@ First version.
 - Conservative semi-Lagrangian advection, fifth order in space, with monotonicity and positivity limits.
 - Periodic, reservoir, absorbing and reflecting ends; potential, field and floating conditions.
 - Insulating bodies that keep charge where it lands, driven and floating conductors, lit emission with shadows.
-- Emission from spheres and cylinders follows the smooth surface, not the steps of the grid.
+- Spheres and cylinders emit as the smooth surface, not as the steps of the grid, and as insulators share the charge
+  that lands on neighbouring steps.
 - MPI over space and OpenMP inside a rank; checkpoints that restart on another number of ranks.
 - `.npy` and CSV output, the `nagi` Python package (reader, plots, templates) and a runops adapter.

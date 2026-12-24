@@ -177,6 +177,50 @@ def test_lit_insulating_cylinder_charges_smoothly(simulate):
     assert abs(r.history["lost_p"]).max() < 1e-4 * r.history["number_p"][-1]
 
 
+def quiet_rock(material, cells, dt, steps, flux, nv):
+    """A round body at the corner of mirrors, in plasma at rest, emitting evenly."""
+    d = len(cells)
+    vi = [1.6] * d
+    names = [f"x{k + 1}" for k in range(d)]
+    return dict(
+        run=dict(dt=dt, steps=steps),
+        grid=dict(cells=cells, lower=[0.0] * d, upper=[8.0] * d),
+        boundary={f"{x}_lower": dict(particles="reflect", field="field") for x in names}
+        | {f"{x}_upper": dict(particles="reservoir", field="potential") for x in names},
+        species=[
+            dict(name="e", charge=-1, mass=1, cells=[nv] * d, lower=[-5.0] * d, upper=[5.0] * d)
+            | dict(maxwellian=[dict(density=1, temperature=1)]),
+            dict(name="i", charge=1, mass=25, cells=[nv] * d, lower=[-v for v in vi], upper=vi)
+            | dict(maxwellian=[dict(density=1, temperature=1)]),
+            dict(name="p", charge=-1, mass=1, cells=[nv] * d, lower=[-3.0] * d, upper=[3.0] * d, empty=True),
+        ],
+        body=[dict(name="rock", shape="sphere", center=[0.0] * d, radius=2.0, material=material)],
+        emission=[dict(surface="rock", species="p", flux=flux, temperature=0.3)],
+        output=dict(fields_every=steps),
+    )
+
+
+def test_insulating_cylinder_floats_like_a_conductor(simulate):
+    """With everything the same from all sides, the surface has one potential, whatever the body is made
+    of. Steps that keep their own charge differ by a fraction of the photoelectron temperature (rms 0.032
+    here, and no less on finer grids)."""
+    inside = {}
+    for material in ("conductor", "insulator"):
+        r = simulate(quiet_rock(material, [40, 40], 0.1, 200, 3.0, 24))
+        inside[material] = r.field("phi")[-1][r.solid > 0]
+    assert inside["conductor"].std() < 1e-6
+    assert inside["insulator"].mean() == pytest.approx(inside["conductor"].mean(), abs=0.01)
+    assert inside["insulator"].std() < 0.018
+
+
+def test_insulating_sphere_shares_charge_evenly(simulate):
+    r = simulate(quiet_rock("insulator", [10, 10, 10], 0.2, 12, 1.0, 10))
+    phi = r.field("phi")[-1]
+    for axes in ((1, 0, 2), (0, 2, 1), (2, 1, 0)):
+        np.testing.assert_allclose(phi.transpose(axes), phi, atol=2e-3)
+    assert r.surfaces["rock"].charge[-1] > 1
+
+
 def test_shadow(simulate):
     """A wall of light behind a wide plate stays dark."""
     config = scene(steps=2)
