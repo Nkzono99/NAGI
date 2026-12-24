@@ -441,6 +441,9 @@ contains
                      //num(total(1, k, s))//','//num(total(2, k, s)))
       end do
     end do
+    call flush_table(sim%history)
+    call flush_table(sim%surfaces)
+    call flush_table(sim%fluxes)
   end subroutine write_history
 
   !> Bodies, and domain faces that particles cross.
@@ -518,6 +521,7 @@ contains
         call put(rho)
       end do
     end do
+    if (sim%dom%rank == 0) call flush_table(sim%steps)
   contains
     subroutine put(x)
       real(dp), intent(in) :: x(:)
@@ -575,6 +579,7 @@ contains
       if (dom%rank /= 0) return
       call append_series(sim%phase(i), total)
       call add_row(sim%phase_steps(i), num(sim%step)//','//num(sim%step*sim%cfg%dt))
+      call flush_table(sim%phase_steps(i))
     end associate
   end subroutine write_phase
 

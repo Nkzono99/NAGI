@@ -9,7 +9,7 @@ module nagi_output
   use nagi_domain
   implicit none
   private
-  public :: series_t, open_series, append_series, write_cells, read_cells, table_t, open_table, add_row, num, json_text
+  public :: series_t, open_series, append_series, write_cells, read_cells, table_t, open_table, add_row, flush_table, num, json_text
 
   integer, parameter :: HEADER_BYTES = 192
 
@@ -17,7 +17,7 @@ module nagi_output
   type :: series_t
     character(PATH_LEN) :: path = ''
     integer, allocatable :: shape(:)
-    integer :: count = 0
+    integer :: count = 0, unit = -1        ! stays open: opening a file is slow on parallel file systems
   end type series_t
 
   !> A CSV file, held by rank 0. The first column is the step.
@@ -82,7 +82,6 @@ contains
     type(series_t), intent(out) :: s
     character(*), intent(in) :: path
     integer, intent(in) :: shape(:), keep
-    integer :: unit
     logical :: there
     s%path = path
     s%shape = pack(shape, shape > 1)
@@ -91,40 +90,39 @@ contains
     inquire (file=path, exist=there)
     if (keep > 0 .and. there) then
       s%count = keep
-      open (newunit=unit, file=path, access='stream', form='unformatted', status='old', action='readwrite')
+      open (newunit=s%unit, file=path, access='stream', form='unformatted', status='old', action='readwrite')
     else
-      open (newunit=unit, file=path, access='stream', form='unformatted', status='replace')
+      open (newunit=s%unit, file=path, access='stream', form='unformatted', status='replace')
     end if
-    write (unit, pos=1) npy_header('<f4', [s%shape, s%count])
-    close (unit)
+    write (s%unit, pos=1) npy_header('<f4', [s%shape, s%count])
+    flush (s%unit)
   end subroutine open_series
 
   subroutine append_series(s, a)
     type(series_t), intent(inout) :: s
     real(dp), intent(in) :: a(:)
-    integer :: unit
     integer(i8) :: at
     at = HEADER_BYTES + 1 + 4_i8*size(a, kind=i8)*s%count
-    open (newunit=unit, file=s%path, access='stream', form='unformatted', status='old', action='readwrite')
-    write (unit, pos=at) real(a, sp)
-    flush (unit)
+    write (s%unit, pos=at) real(a, sp)
+    flush (s%unit)
     s%count = s%count + 1
-    write (unit, pos=1) npy_header('<f4', [s%shape, s%count])
-    close (unit)
+    write (s%unit, pos=1) npy_header('<f4', [s%shape, s%count])
+    flush (s%unit)
   end subroutine append_series
 
   ! ---- arrays over all cells, written and read by all ranks ----------
 
-  !> a(nlead, cell) -> one file with shape (lead..., x1, x2, x3).
+  !> a(1:nlead, cell) -> one file with shape (lead..., x1, x2, x3).
   subroutine write_cells(dom, path, lead, a, single)
     type(domain_t), intent(in) :: dom
     character(*), intent(in) :: path
     integer, intent(in) :: lead(:)
     real(dp), intent(in) :: a(:, :)
     logical, intent(in) :: single
-    integer :: fh, ierr, element, view, nlead, c0, c1, step, rounds, mine, r, base
+    integer :: fh, ierr, element, view, nlead, c, c0, c1, step, rounds, mine, r, base
     integer(MPI_OFFSET_KIND) :: offset
     real(sp), allocatable :: buf(:, :)
+    real(dp), allocatable :: whole(:, :)
     nlead = product(lead)
     if (dom%rank == 0) then
       open (newunit=fh, file=path, access='stream', form='unformatted', status='replace')
@@ -147,11 +145,17 @@ contains
       c1 = min(r*step, dom%ncell)
       if (single) then
         allocate (buf(nlead, max(c1 - c0, 1)))
-        if (c1 > c0) buf = real(a(:, c0 + 1:c1), sp)
+        if (c1 > c0) buf = real(a(1:nlead, c0 + 1:c1), sp)
         call MPI_File_write_all(fh, buf, c1 - c0, element, MPI_STATUS_IGNORE, ierr)
         deallocate (buf)
       else
-        call MPI_File_write_all(fh, a(1, min(c0 + 1, dom%ncell)), c1 - c0, element, MPI_STATUS_IGNORE, ierr)
+        allocate (whole(nlead, max(c1 - c0, 1)))
+        !$omp parallel do schedule(static)
+        do c = 1, c1 - c0
+          whole(:, c) = a(1:nlead, c0 + c)
+        end do
+        call MPI_File_write_all(fh, whole, c1 - c0, element, MPI_STATUS_IGNORE, ierr)
+        deallocate (whole)
       end if
       if (ierr /= MPI_SUCCESS) call fatal('cannot write '//trim(path)//' (disk full?)')
     end do
@@ -165,7 +169,8 @@ contains
     type(domain_t), intent(in) :: dom
     character(*), intent(in) :: path
     integer, intent(in) :: lead(:)
-    real(dp), intent(out) :: a(:, :)
+    real(dp), intent(inout) :: a(:, :)
+    real(dp), allocatable :: whole(:, :)
     integer :: fh, ierr, element, view, nlead, c0, c1, step, rounds, mine, r
     integer(MPI_OFFSET_KIND) :: offset, bytes
     nlead = product(lead)
@@ -183,8 +188,11 @@ contains
     do r = 1, rounds
       c0 = min((r - 1)*step, dom%ncell)
       c1 = min(r*step, dom%ncell)
-      call MPI_File_read_all(fh, a(1, min(c0 + 1, dom%ncell)), c1 - c0, element, MPI_STATUS_IGNORE, ierr)
+      allocate (whole(nlead, max(c1 - c0, 1)))
+      call MPI_File_read_all(fh, whole, c1 - c0, element, MPI_STATUS_IGNORE, ierr)
       if (ierr /= MPI_SUCCESS) call fatal('cannot read '//trim(path))
+      a(1:nlead, c0 + 1:c1) = whole(:, 1:c1 - c0)
+      deallocate (whole)
     end do
     call MPI_File_close(fh, ierr)
     call MPI_Type_free(element, ierr)
@@ -250,7 +258,12 @@ contains
     type(table_t), intent(in) :: t
     character(*), intent(in) :: row
     write (t%unit, '(a)') row
-    flush (t%unit)
   end subroutine add_row
+
+  !> Hand the rows so far to the file system.
+  subroutine flush_table(t)
+    type(table_t), intent(in) :: t
+    flush (t%unit)
+  end subroutine flush_table
 
 end module nagi_output

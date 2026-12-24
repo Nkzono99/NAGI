@@ -47,11 +47,12 @@ def scene(steps=30, material="conductor", **run):
     )
 
 
-@pytest.mark.parametrize("material", ["conductor", "insulator"])
-def test_charge_budget(simulate, material):
+@pytest.mark.parametrize("material, dt", [("conductor", 0.1), ("insulator", 0.1), ("insulator", 0.3)])
+def test_charge_budget(simulate, material, dt):
     """The charge of a conductor comes from the field on its surface, that of an insulator from its
-    faces. Both must be what the body collected; a conductor held at a potential has a supply instead."""
-    r = simulate(scene(material=material))
+    faces. Both must be what the body collected; a conductor held at a potential has a supply instead.
+    With dt = 0.3 the electrons travel 0 to 2 whole cells per step."""
+    r = simulate(scene(material=material, dt=dt))
     s = r.surfaces["probe"]
     net = s.emitted["e"] - s.absorbed["e"] + s.absorbed["i"] - s.emitted["i"]
     assert np.allclose(s.charge, net, atol=1e-12)

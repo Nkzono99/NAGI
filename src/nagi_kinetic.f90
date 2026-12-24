@@ -18,10 +18,11 @@ module nagi_kinetic
   type :: plasma_t
     type(species_t) :: cfg
     integer :: nv = 1                               ! velocity cells
+    integer :: lead = 1                             ! first dimension of f, at least nv
     integer :: limiter = LIMIT_MP
     real(dp) :: dvol = 1                            ! velocity volume of a cell
     real(dp), allocatable :: v(:, :)                ! (iv, 3) cell centres
-    real(dp), allocatable :: f(:, :)                ! (iv, cell)
+    real(dp), allocatable :: f(:, :)                ! (iv, cell), iv <= nv
     real(dp), allocatable :: reservoir(:)           ! (iv)
     type(source_t), allocatable :: source(:)
     integer, allocatable :: chunk(:)                ! first velocity of each chunk, and nv+1
@@ -37,6 +38,9 @@ module nagi_kinetic
 
   integer, parameter :: CHUNK_TARGET = 256
   integer, parameter :: NMOMENT = 8
+
+  ! Ghost layers of the sweep under way. Kept, because fresh pages cost as much as filling them.
+  real(dp), allocatable, target :: ghosts(:), parcels(:)
 
 contains
 
@@ -84,7 +88,8 @@ contains
     nc = (p%nv + m - 1)/m
     allocate (p%chunk(nc + 1))
     p%chunk = [(1 + (i - 1)*m, i=1, nc), p%nv + 1]
-    allocate (p%f(p%nv, dom%ncell))
+    p%lead = spaced(p%nv)
+    allocate (p%f(p%lead, dom%ncell))
     !$omp parallel do private(i, j, k, x, g, e, m, d, iv) schedule(static)
     do c = 1, dom%ncell
       i = mod(c - 1, dom%n(1)) + 1
@@ -259,29 +264,31 @@ contains
     integer, intent(in) :: d
     real(dp), intent(in) :: dt
     real(dp), intent(inout) :: charge(0:, :)
-    real(dp), allocatable :: below(:, :, :), above(:, :, :), coef(:, :), gain(:, :), give(:, :)
+    real(dp), pointer, contiguous :: below(:, :, :), above(:, :, :)
+    real(dp), allocatable :: coef(:, :), gain(:, :), give(:, :), q(:, :), moved(:, :)
     integer, allocatable :: sgn(:), shift(:)
-    integer :: h, nl, nc, iv, t, ic, w
-    real(dp) :: a, c(NCOEF), unit, area
+    integer :: h, nl, nc, t, ic, w, m
+    real(dp) :: a, unit, area
     h = dom%h(d)
     nl = dom%nline(d)
     nc = size(p%chunk) - 1
-    allocate (below(p%nv, h, nl), above(p%nv, h, nl), coef(p%nv, NCOEF), sgn(p%nv), shift(p%nv))
+    m = spaced(maxval(p%chunk(2:) - p%chunk(:nc)))
+    call reserve(ghosts, 2_i8*p%nv*h*nl)
+    below(1:p%nv, 1:h, 1:nl) => ghosts(1:int(p%nv, i8)*h*nl)
+    above(1:p%nv, 1:h, 1:nl) => ghosts(int(p%nv, i8)*h*nl + 1:2_i8*p%nv*h*nl)
+    allocate (coef(spaced(p%nv), NCOEF), sgn(p%nv), shift(p%nv))
     allocate (gain(nc, dom%walls(d)%n), give(nc, dom%walls(d)%n))
     gain = 0
     give = 0
     call exchange_halo(p, dom, d, below, above)
-    !$omp parallel private(a, c)
-    !$omp do schedule(static)
-    do iv = 1, p%nv
-      call split_shift(p%v(iv, d)*dt/dom%dx(d), sgn(iv), shift(iv), a)
-      call flux_coefs(a, c)
-      coef(iv, :) = c
-    end do
+    call shift_coefs(p%nv, p%v(:, d)*(dt/dom%dx(d)), sgn, shift, coef, size(coef, 1))
+    !$omp parallel private(q, moved)
+    allocate (q(m, 0:dom%n(d) + 2*h + 6), moved(m, 0:dom%n(d) + 4))
     !$omp do collapse(2) schedule(static)
     do t = 1, nl
       do ic = 1, nc
-        call sweep_line(p, dom, d, t, ic, coef, sgn, shift, below(1, 1, t), above(1, 1, t), gain, give)
+        call sweep_line(p, dom, d, t, ic, coef, sgn, shift, below(:, :, t), above(:, :, t), gain, give, &
+                        q, moved, m)
       end do
     end do
     !$omp end parallel
@@ -301,17 +308,18 @@ contains
   end subroutine sweep_space
 
   !> One line, one chunk of velocities.
-  subroutine sweep_line(p, dom, d, t, ic, coef, sgn, shift, below, above, gain, give)
+  subroutine sweep_line(p, dom, d, t, ic, coef, sgn, shift, below, above, gain, give, q, moved, ldq)
     type(plasma_t), intent(inout) :: p
     type(domain_t), intent(in) :: dom
-    integer, intent(in) :: d, t, ic, sgn(:), shift(:)
-    real(dp), intent(in) :: coef(p%nv, NCOEF), below(p%nv, *), above(p%nv, *)
+    integer, intent(in) :: d, t, ic, sgn(:), shift(:), ldq
+    real(dp), intent(in) :: coef(spaced(p%nv), NCOEF), below(p%nv, *), above(p%nv, *)
     real(dp), intent(inout) :: gain(:, :), give(:, :)
-    integer :: n, h, v0, m, i, j, k, c0, st, r, r0, r1, i0, i1, nloc, s, jin
+    real(dp), intent(inout) :: q(ldq, 0:*), moved(ldq, 0:*)     ! workspace
+    integer :: n, h, v0, m, i, j, k, c0, st, r, g0, g1, r0, r1, i0, i1, nloc, s, col
     integer :: up, down, first, last, inflow, outflow          ! the ends as the current velocities see them
     logical :: forward
-    real(dp) :: q(p%chunk(ic + 1) - p%chunk(ic), 0:dom%n(d) + 2*dom%h(d) + 6)
-    real(dp) :: pin(p%chunk(ic + 1) - p%chunk(ic)), pout(p%chunk(ic + 1) - p%chunk(ic)), total
+    real(dp) :: pin(ldq), pout(ldq), total
+    integer :: jin(ldq)
     integer :: src(-2:dom%n(d) + 2), dst(dom%n(d)), in_lo, in_hi, out_lo, out_hi
     n = dom%n(d)
     h = dom%h(d)
@@ -325,11 +333,11 @@ contains
     out_lo = in_lo + 2
     out_hi = in_lo + 4
     do i = 1, h
-      q(:, i) = below(v0 + 1:v0 + m, i)
-      q(:, h + n + i) = above(v0 + 1:v0 + m, i)
+      q(1:m, i) = below(v0 + 1:v0 + m, i)
+      q(1:m, h + n + i) = above(v0 + 1:v0 + m, i)
     end do
     do i = 1, n
-      q(:, h + i) = p%f(v0 + 1:v0 + m, c0 + (i - 1)*st)
+      q(1:m, h + i) = p%f(v0 + 1:v0 + m, c0 + (i - 1)*st)
     end do
     associate (wall => dom%walls(d))
       do r = wall%start(t), wall%start(t + 1) - 1
@@ -337,22 +345,25 @@ contains
         i1 = min(wall%b(r), n)
         nloc = i1 - i0 + 1
         if (wall%lo(r) /= 0) then
-          call inflow_column(wall%lo(r), q(:, in_lo))
-          call extrapolate(q(:, h + wall%a(r)), q(:, h + min(wall%a(r) + 1, wall%b(r))), q(:, out_lo), q(:, out_lo + 1))
+          call inflow_column(wall%lo(r), q(1:m, in_lo))
+          call extrapolate(m, q(1, h + wall%a(r)), q(1, h + min(wall%a(r) + 1, wall%b(r))), &
+                           q(1, out_lo), q(1, out_lo + 1))
         end if
         if (wall%hi(r) /= 0) then
-          call inflow_column(wall%hi(r), q(:, in_hi))
-          call extrapolate(q(:, h + wall%b(r)), q(:, h + max(wall%b(r) - 1, wall%a(r))), q(:, out_hi), q(:, out_hi + 1))
+          call inflow_column(wall%hi(r), q(1:m, in_hi))
+          call extrapolate(m, q(1, h + wall%b(r)), q(1, h + max(wall%b(r) - 1, wall%a(r))), &
+                           q(1, out_hi), q(1, out_hi + 1))
         end if
-        r0 = 1
-        do while (r0 <= m)
-          r1 = r0
-          do while (r1 < m)
-            if (sgn(v0 + r1 + 1) /= sgn(v0 + r0) .or. shift(v0 + r1 + 1) /= shift(v0 + r0)) exit
-            r1 = r1 + 1
+        ! Velocities of one direction go together; those that travel more whole cells than others
+        ! are first moved to their places.
+        g0 = 1
+        do while (g0 <= m)
+          g1 = g0
+          do while (g1 < m)
+            if (sgn(v0 + g1 + 1) /= sgn(v0 + g0)) exit
+            g1 = g1 + 1
           end do
-          s = shift(v0 + r0)
-          forward = sgn(v0 + r0) > 0
+          forward = sgn(v0 + g0) > 0
           ! Positions 1..nloc run downstream; the fluid of this run fills first..last.
           if (forward) then
             first = wall%a(r) - i0 + 1
@@ -365,39 +376,73 @@ contains
             up = wall%hi(r); inflow = in_hi
             down = wall%lo(r); outflow = out_lo
           end if
-          do k = -2, nloc + 2
-            src(k) = column(k - s)
-          end do
           do k = 1, nloc
             dst(k) = c0 + (merge(i0 + k - 1, i1 - k + 1, forward) - 1)*st
           end do
-          jin = -1
-          if (up /= 0) jin = min(first - 1 + s, nloc)
-          call advect_run(r1 - r0 + 1, nloc, q(r0, 0), m, src, coef(v0 + r0, 1), p%nv, p%limiter, jin, &
-                          p%f(v0 + r0, 1), p%nv, dst, pin(r0), pout(r0))
+          jin(g0:g1) = -1
+          if (up /= 0) jin(g0:g1) = min(first - 1 + shift(v0 + g0:v0 + g1), nloc)
+          s = shift(v0 + g0)
+          if (all(shift(v0 + g0:v0 + g1) == s)) then
+            do k = -2, nloc + 2
+              src(k) = column(k - s)
+            end do
+            call advect_run(g1 - g0 + 1, nloc, q(g0, 0), ldq, src, coef(v0 + g0, 1), size(coef, 1), p%limiter, jin(g0), &
+                            p%f(v0 + g0, 1), p%lead, dst, pin(g0), pout(g0))
+          else
+            r0 = g0
+            do while (r0 <= g1)
+              r1 = last_alike(r0, g1)
+              do k = -2, nloc + 2
+                col = column(k - shift(v0 + r0))
+                !$omp simd
+                do i = r0, r1
+                  moved(i, k + 2) = q(i, col)
+                end do
+              end do
+              r0 = r1 + 1
+            end do
+            src(-2:nloc + 2) = [(k + 2, k=-2, nloc + 2)]
+            call advect_run(g1 - g0 + 1, nloc, moved(g0, 0), ldq, src, coef(v0 + g0, 1), size(coef, 1), p%limiter, jin(g0), &
+                            p%f(v0 + g0, 1), p%lead, dst, pin(g0), pout(g0))
+          end if
           if (up /= 0) then
             if (wall%owned(up)) then
               total = 0
-              do i = r0, r1
-                total = total + (s + coef(v0 + i, 1))*q(i, inflow)
+              do i = g0, g1
+                total = total + (shift(v0 + i) + coef(v0 + i, 1))*q(i, inflow)
               end do
               give(ic, up) = give(ic, up) + total
             end if
           end if
           if (down /= 0) then
             if (wall%owned(down)) then
-              total = sum(pout(r0:r1))
-              do j = 0, s - 1
-                total = total + sum(q(r0:r1, column(nloc - j)))
+              total = sum(pout(g0:g1))
+              r0 = g0
+              do while (r0 <= g1)
+                r1 = last_alike(r0, g1)
+                do j = 0, shift(v0 + r0) - 1
+                  total = total + sum(q(r0:r1, column(nloc - j)))
+                end do
+                r0 = r1 + 1
               end do
               gain(ic, down) = gain(ic, down) + total
             end if
           end if
-          r0 = r1 + 1
+          g0 = g1 + 1
         end do
       end do
     end associate
   contains
+    !> Last of the velocities r0..g1 that travel as many whole cells as r0.
+    pure integer function last_alike(r0, g1) result(r1)
+      integer, intent(in) :: r0, g1
+      r1 = r0
+      do while (r1 < g1)
+        if (shift(v0 + r1 + 1) /= shift(v0 + r0)) exit
+        r1 = r1 + 1
+      end do
+    end function last_alike
+
     !> Column of q at position k as the current velocities see it.
     pure integer function column(k)
       integer, intent(in) :: k
@@ -426,22 +471,43 @@ contains
       end do
     end subroutine inflow_column
 
-    pure subroutine extrapolate(q1, q2, e1, e2)
-      real(dp), intent(in) :: q1(:), q2(:)
-      real(dp), intent(out) :: e1(:), e2(:)
+    pure subroutine extrapolate(m, q1, q2, e1, e2)
+      integer, intent(in) :: m
+      real(dp), intent(in) :: q1(m), q2(m)
+      real(dp), intent(out) :: e1(m), e2(m)
       e1 = max(0.0_dp, 2*q1 - q2)
       e2 = max(0.0_dp, 3*q1 - 2*q2)
     end subroutine extrapolate
   end subroutine sweep_line
+
+  !> First dimension for columns of n values. Columns a power of two apart fall on the same few places
+  !> of the caches and push each other out.
+  pure integer function spaced(n)
+    integer, intent(in) :: n
+    spaced = n
+    if (mod(n, 128) == 0) spaced = n + 72
+  end function spaced
+
+  !> Make room for n values.
+  subroutine reserve(a, n)
+    real(dp), allocatable, intent(inout) :: a(:)
+    integer(i8), intent(in) :: n
+    if (allocated(a)) then
+      if (size(a, kind=i8) >= n) return
+      deallocate (a)
+    end if
+    allocate (a(n))
+  end subroutine reserve
 
   !> The h layers next to the block along d, from the neighbours or the mirror image.
   subroutine exchange_halo(p, dom, d, below, above)
     type(plasma_t), intent(in) :: p
     type(domain_t), intent(in) :: dom
     integer, intent(in) :: d
-    real(dp), intent(out) :: below(:, :, :), above(:, :, :)
-    real(dp), allocatable :: slo(:, :, :), shi(:, :, :)
-    integer :: h, n, nl, st, t, k, c, ierr, vtype, req(4), iv, stepv, id, mirror(p%nv)
+    real(dp), contiguous, intent(out) :: below(:, :, :), above(:, :, :)
+    real(dp), pointer, contiguous :: slo(:, :, :), shi(:, :, :)
+    integer :: h, n, nl, st, t, k, c, ierr, vtype, req(4), iv, stepv, id, mirror(p%nv), far
+    integer(i8) :: layer
     logical :: self
     h = dom%h(d)
     n = dom%n(d)
@@ -453,22 +519,48 @@ contains
       do t = 1, nl
         c = dom%line0(t, d)
         do k = 1, h
-          below(:, k, t) = p%f(:, c + (n - h + k - 1)*st)
-          above(:, k, t) = p%f(:, c + (k - 1)*st)
+          below(:, k, t) = p%f(1:p%nv, c + (n - h + k - 1)*st)
+          above(:, k, t) = p%f(1:p%nv, c + (k - 1)*st)
         end do
       end do
       return
     end if
-    allocate (slo(p%nv, h, nl), shi(p%nv, h, nl))
+    stepv = product(p%cfg%nv(1:d - 1))
+    do iv = 1, p%nv
+      id = mod((iv - 1)/stepv, p%cfg%nv(d))
+      mirror(iv) = iv + (p%cfg%nv(d) - 1 - 2*id)*stepv
+    end do
+    layer = int(p%nv, i8)*h*nl
+    call reserve(parcels, 2*layer)
+    slo(1:p%nv, 1:h, 1:nl) => parcels(1:layer)
+    shi(1:p%nv, 1:h, 1:nl) => parcels(layer + 1:2*layer)
+    far = (n - 1)*st
     !$omp parallel do private(k, c) schedule(static)
     do t = 1, nl
       c = dom%line0(t, d)
-      do k = 1, h
-        slo(:, k, t) = p%f(:, c + (k - 1)*st)
-        shi(:, k, t) = p%f(:, c + (n - h + k - 1)*st)
-      end do
-      if (dom%nbr(1, d) == MPI_PROC_NULL) below(:, :, t) = 0
-      if (dom%nbr(2, d) == MPI_PROC_NULL) above(:, :, t) = 0
+      ! Without a neighbour the layers hold the mirror image or nothing.
+      if (dom%nbr(1, d) /= MPI_PROC_NULL) then
+        do k = 1, h
+          slo(:, k, t) = p%f(1:p%nv, c + (k - 1)*st)
+        end do
+      else if (dom%reflect(1, d)) then
+        do k = 1, h
+          below(:, h + 1 - k, t) = p%f(mirror, c + (k - 1)*st)
+        end do
+      else
+        below(:, :, t) = 0
+      end if
+      if (dom%nbr(2, d) /= MPI_PROC_NULL) then
+        do k = 1, h
+          shi(:, k, t) = p%f(1:p%nv, c + far - (h - k)*st)
+        end do
+      else if (dom%reflect(2, d)) then
+        do k = 1, h
+          above(:, k, t) = p%f(mirror, c + far - (k - 1)*st)
+        end do
+      else
+        above(:, :, t) = 0
+      end if
     end do
     ! One element is a whole velocity grid, so counts stay small.
     call MPI_Type_contiguous(p%nv, MPI_DOUBLE_PRECISION, vtype, ierr)
@@ -479,19 +571,6 @@ contains
     call MPI_Isend(shi, h*nl, vtype, dom%nbr(2, d), 41, dom%comm, req(4), ierr)
     call MPI_Waitall(4, req, MPI_STATUSES_IGNORE, ierr)
     call MPI_Type_free(vtype, ierr)
-    if (.not. any(dom%reflect(:, d))) return
-    stepv = product(p%cfg%nv(1:d - 1))
-    do iv = 1, p%nv
-      id = mod((iv - 1)/stepv, p%cfg%nv(d))
-      mirror(iv) = iv + (p%cfg%nv(d) - 1 - 2*id)*stepv
-    end do
-    !$omp parallel do private(k) schedule(static)
-    do t = 1, nl
-      do k = 1, h
-        if (dom%reflect(1, d) .and. dom%nbr(1, d) == MPI_PROC_NULL) below(:, h + 1 - k, t) = slo(mirror, k, t)
-        if (dom%reflect(2, d) .and. dom%nbr(2, d) == MPI_PROC_NULL) above(:, k, t) = shi(mirror, h + 1 - k, t)
-      end do
-    end do
   end subroutine exchange_halo
 
   ! ---- velocity ------------------------------------------------------
@@ -584,9 +663,7 @@ contains
     select case (dim)
     case (1)
       do j3 = 1, n3
-        do j2 = 1, n2
-          call advect_line(f(1, j2, j3), n1, s*(e(1) + v2(j2)*b(3) - v3(j3)*b(2)), limiter)
-        end do
+        call advect_lines(f(1, 1, j3), n1, n2, s*(e(1) + v2*b(3) - v3(j3)*b(2)), limiter)
       end do
     case (2)
       do j3 = 1, n3
