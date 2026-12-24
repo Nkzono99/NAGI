@@ -48,7 +48,8 @@ nagi plot output                 # 図
 100 倍以上遅くなるので、コアの割り当てを確かめてください。Intel MPI では `I_MPI_PIN_DOMAIN` に rank あたりの論理 CPU の数を渡します。
 ハイパースレッドが 2 本ある機械で 8 コアずつなら `I_MPI_PIN_DOMAIN=16:compact` です（`omp` と書くと 4 コアに 8 thread が載ります）。
 1 コアに 2 thread を置く（この例では `OMP_NUM_THREADS=16 OMP_PLACES=threads`）と、Intel Xeon Max 9480 では 1 割速くなりました。
-rank あたり 2〜8 コアが速く、16 コアと 32 コアでは 8 コアより 2〜4 割遅くなりました（32 コアを使ったとき）。
+32 コアでは rank あたり 2〜8 コアが無難です。物体のある例題では、8 コアに比べて 16 コアで 2 割、32 コアで 4 割、1 コアで 1 割遅く、
+周期の箱ではどの並べ方も 1 割以内の差でした。
 途中で止まった計算は `nagi-sim nagi.toml --resume` で続きから進みます。
 
 ## 文書
