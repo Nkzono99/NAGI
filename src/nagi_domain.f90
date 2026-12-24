@@ -9,7 +9,7 @@ module nagi_domain
   use nagi_config
   implicit none
   private
-  public :: domain_t, walls_t, init_domain, estimate_halo, fill_ghosts, sync_faces, gather_cells
+  public :: domain_t, walls_t, init_domain, block_range, estimate_halo, fill_ghosts, sync_faces, gather_cells
   public :: body_surface, surface_name, line_index, find_face, surface_normal
 
   !> Faces between a fluid cell and a solid (a body, or a domain face that takes particles).

@@ -9,6 +9,7 @@ module nagi_poisson
   use nagi_base
   use nagi_config
   use nagi_domain
+  use nagi_multigrid
   implicit none
   private
   public :: poisson_t, face_array_t, init_poisson, solve_field, keeps_charge, charge_on
@@ -31,6 +32,7 @@ module nagi_poisson
     real(dp), allocatable :: eps(:)                ! per cell
     real(dp), allocatable :: g(:, :, :)            ! (side, d, cell) coupling to the neighbour
     real(dp), allocatable :: diag(:)
+    type(multigrid_t) :: mg                        ! preconditioner, in two and three dimensions
     real(dp), allocatable :: rhs0(:)               ! from potentials and fields given in the input
     real(dp) :: face_value(2, 3) = 0               ! potential or field given on the domain faces
     real(dp), allocatable :: body_eps(:), v(:)     ! per body: permittivity (-1 conductor), potential
@@ -77,7 +79,7 @@ contains
     type(config_t), intent(in) :: cfg
     integer :: c, d, side, idx(3), k(3), nb, b, i, j, ierr
     real(dp) :: anchor, total, sgn
-    real(dp), allocatable :: rhs(:), capacity(:, :)
+    real(dp), allocatable :: rhs(:), capacity(:, :), wall(:, :)
     ps%eps0 = cfg%units%eps0
     ps%tolerance = cfg%tolerance
     ps%max_iterations = cfg%max_iterations
@@ -96,8 +98,9 @@ contains
     end do
     associate (n => dom%ncell)
       allocate (ps%tag(2, 3, n), ps%neighbour(2, 3, n), ps%active(n), ps%body(n), ps%eps(n), ps%g(2, 3, n))
-      allocate (ps%face_e(2, 3, n), ps%diag(n), ps%rhs0(n), ps%phi(n), ps%before(n), rhs(n))
+      allocate (ps%face_e(2, 3, n), ps%diag(n), ps%rhs0(n), ps%phi(n), ps%before(n), rhs(n), wall(3, n))
     end associate
+    wall = 0
     ps%tag = PLAIN
     ps%neighbour = 0
     ps%g = 0
@@ -123,7 +126,7 @@ contains
             select case (cfg%face(side, d)%field)
             case (F_POTENTIAL)
               ps%tag(side, d, c) = POTENTIAL
-              ps%diag(c) = ps%diag(c) + 2*ps%eps(c)/dom%dx(d)**2
+              wall(d, c) = wall(d, c) + 2*ps%eps(c)/dom%dx(d)**2
               ps%rhs0(c) = ps%rhs0(c) + 2*ps%eps(c)/dom%dx(d)**2*cfg%face(side, d)%value
               anchor = anchor + 1
             case (F_FIELD)
@@ -139,7 +142,7 @@ contains
           ps%neighbour(side, d, c) = int(b, i1)
           if (ps%body_eps(b) < 0) then
             ps%tag(side, d, c) = CONDUCTOR
-            ps%diag(c) = ps%diag(c) + 2*ps%eps(c)/dom%dx(d)**2
+            wall(d, c) = wall(d, c) + 2*ps%eps(c)/dom%dx(d)**2
             ps%rhs0(c) = ps%rhs0(c) + 2*ps%eps(c)/dom%dx(d)**2*ps%v(b)
             anchor = anchor + 1
           else
@@ -149,7 +152,9 @@ contains
           end if
         end do
       end do
+      ps%diag(c) = ps%diag(c) + sum(wall(:, c))
     end do
+    if (dom%ndim > 1) call init_multigrid(ps%mg, dom, ps%g, wall)
     call MPI_Allreduce(anchor, total, 1, MPI_DOUBLE_PRECISION, MPI_SUM, dom%comm, ierr)
     ps%singular = total == 0
     if (size(ps%float) == 0) return
@@ -418,14 +423,14 @@ contains
     x = y(dom%off(1) + 1:dom%off(1) + dom%ncell)
   end subroutine solve_line
 
-  !> Conjugate gradients, preconditioned by the diagonal.
+  !> Conjugate gradients, preconditioned by multigrid.
   subroutine solve_cg(ps, dom, b, x)
     type(poisson_t), intent(inout) :: ps
     type(domain_t), intent(in) :: dom
     real(dp), intent(in) :: b(:)
     real(dp), intent(inout) :: x(:)
     real(dp), allocatable :: p(:, :, :), r(:), z(:), ap(:)
-    real(dp) :: rz, rz_old, pap, bb, rr, alpha, pair(3)
+    real(dp) :: rz, rz_old, pap, bb, rr, pair(2)
     integer :: it
     allocate (p(0:dom%n(1) + 1, 0:dom%n(2) + 1, 0:dom%n(3) + 1), r(dom%ncell), z(dom%ncell), ap(dom%ncell))
     p = 0
@@ -433,29 +438,32 @@ contains
     call apply(ps, dom, p, ap)
     r = b - ap
     where (.not. ps%active) r = 0
-    z = r/max(ps%diag, tiny(1.0_dp))
-    call dots(dom, r, z, r, r, b, b, pair)
-    rz = pair(1)
-    rr = pair(2)
-    bb = pair(3)
+    call dots(dom, r, r, b, b, pair)
+    rr = pair(1)
+    bb = pair(2)
     ps%iterations = 0
     if (bb == 0) then
       x = 0
       ps%residual = 0
       return
     end if
-    call put(z)
+    rz = 0
     do it = 1, ps%max_iterations
       if (rr <= ps%tolerance**2*bb) exit
+      call precondition(ps%mg, r, z)
+      rz_old = rz
+      call dots(dom, r, z, pair=pair)
+      rz = pair(1)
+      if (it == 1) then
+        call put(z)
+      else
+        call advance(rz/rz_old)
+      end if
       call apply(ps, dom, p, ap)
       call dot_field(dom, p, ap, pap)
-      alpha = rz/pap
-      call step(alpha)
-      call dots(dom, r, z, r, r, pair=pair)
-      rz_old = rz
-      rz = pair(1)
-      rr = pair(2)
-      call advance(rz/rz_old)
+      call step(rz/pap)
+      call dots(dom, r, r, pair=pair)
+      rr = pair(1)
       ps%iterations = it
     end do
     ps%residual = sqrt(rr/bb)
@@ -478,7 +486,6 @@ contains
           do i = 1, dom%n(1)
             x(c + i) = x(c + i) + alpha*p(i, i2, i3)
             r(c + i) = r(c + i) - alpha*ap(c + i)
-            z(c + i) = r(c + i)/max(ps%diag(c + i), tiny(1.0_dp))
           end do
         end do
       end do
@@ -522,25 +529,24 @@ contains
     end do
   end subroutine apply
 
-  !> Sums run line by line, so they do not depend on the number of threads.
-  subroutine dots(dom, a, b, c, d, e, f, pair)
+  !> Sums a.b and c.d run line by line, so they do not depend on the number of threads.
+  subroutine dots(dom, a, b, c, d, pair)
     type(domain_t), intent(in) :: dom
-    real(dp), intent(in) :: a(:), b(:), c(:), d(:)
-    real(dp), intent(in), optional :: e(:), f(:)
-    real(dp), intent(out) :: pair(3)
-    real(dp) :: s(3, dom%nline(1)), mine(3)
+    real(dp), intent(in) :: a(:), b(:)
+    real(dp), intent(in), optional :: c(:), d(:)
+    real(dp), intent(out) :: pair(2)
+    real(dp) :: s(2, dom%nline(1)), mine(2)
     integer :: t, i0, i1_, ierr
     !$omp parallel do private(i0, i1_) schedule(static)
     do t = 1, dom%nline(1)
       i0 = (t - 1)*dom%n(1) + 1
       i1_ = t*dom%n(1)
       s(1, t) = dot_product(a(i0:i1_), b(i0:i1_))
-      s(2, t) = dot_product(c(i0:i1_), d(i0:i1_))
-      s(3, t) = 0
-      if (present(e)) s(3, t) = dot_product(e(i0:i1_), f(i0:i1_))
+      s(2, t) = 0
+      if (present(c)) s(2, t) = dot_product(c(i0:i1_), d(i0:i1_))
     end do
     mine = sum(s, dim=2)
-    call MPI_Allreduce(mine, pair, 3, MPI_DOUBLE_PRECISION, MPI_SUM, dom%comm, ierr)
+    call MPI_Allreduce(mine, pair, 2, MPI_DOUBLE_PRECISION, MPI_SUM, dom%comm, ierr)
   end subroutine dots
 
   subroutine dot_field(dom, p, a, total)
