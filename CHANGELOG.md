@@ -16,4 +16,5 @@ First version.
   checkpoints that restart on another number of ranks.
 - Ranks and threads share the cells outside the bodies, and only those cells hold a distribution.
 - One rank per node writes and reads its part of a checkpoint.
+- Tables, fields and phase-space output are written by a background thread, so ranks do not wait for the file system.
 - `.npy` and CSV output, the `nagi` Python package (reader, plots, templates) and a runops adapter.

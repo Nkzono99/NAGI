@@ -24,9 +24,11 @@
   `nagi_vector.c` が動く。式を変えるときは両方を変える。`test-advect` が、乱数の 3000 通りで両者を比べる。
 - **`nagi_vector.c` の速さは計算ノードで測る。** 命令の並べ方で 1.5 倍変わり、CPU の世代でも違う（Ice Lake で速い並べ方が
   Sapphire Rapids では遅かった）。
+- **計算の途中で rank 0 が書く file は `nagi_writer.c` の裏のスレッドに渡す。** 書く順は頼んだ順。checkpoint の `state.txt` を書く前と
+  計算の終わりに `finish_writing` で待つ。裏のスレッドから MPI は呼ばない。
 - `associate` に文字列の式を書かない（GCC 8 で壊れる）。`findloc` は使わず `first_true` を使う。
 
 ## モジュール
 
 `nagi_base`（種別、エラー）→ `nagi_advect`（1 次元の移流。AVX-512 の核は `nagi_vector.c`）→ `nagi_config`（入力）→ `nagi_domain`（分割、物体、壁）→
-`nagi_kinetic`（空間・速度の移流、放出、モーメント）、`nagi_multigrid`（電場の前処理）→ `nagi_poisson`（電場）→ `nagi_skin`（曲面の絶縁体の電荷の分け合い）→ `nagi_output` → `nagi_simulation`（時間の進行、checkpoint）。
+`nagi_kinetic`（空間・速度の移流、放出、モーメント）、`nagi_multigrid`（電場の前処理）→ `nagi_poisson`（電場）→ `nagi_skin`（曲面の絶縁体の電荷の分け合い）→ `nagi_output`（裏で書くスレッドは `nagi_writer.c`）→ `nagi_simulation`（時間の進行、checkpoint）。

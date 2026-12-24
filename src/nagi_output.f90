@@ -2,14 +2,19 @@
 !>
 !> Arrays are stored in Fortran order with x1 first; a growing file has time as its last axis and
 !> its header states only complete records. Everything can be read with numpy.load(mmap_mode="r").
+!>
+!> What rank 0 writes during a run goes through a background thread (nagi_writer.c), in the order of the calls,
+!> so that the ranks do not wait for the file system. finish_writing waits until all of it is in the files.
 module nagi_output
+  use, intrinsic :: iso_c_binding, only: c_int, c_char, c_int64_t, c_null_char, c_ptr, c_loc
   use mpi
   use nagi_base
   use nagi_config
   use nagi_domain
   implicit none
   private
-  public :: series_t, open_series, append_series, write_cells, read_cells, table_t, open_table, add_row, flush_table, num, json_text
+  public :: series_t, open_series, append_series, write_cells, read_cells, table_t, open_table, add_row, flush_table
+  public :: replace_text, finish_writing, num, json_text
 
   integer, parameter :: HEADER_BYTES = 192
   integer, parameter :: PIECE_VALUES = 8388608   ! values that one rank writes or reads at a time
@@ -24,18 +29,37 @@ module nagi_output
   type :: series_t
     character(PATH_LEN) :: path = ''
     integer, allocatable :: shape(:)
-    integer :: count = 0, unit = -1        ! stays open: opening a file is slow on parallel file systems
+    integer :: count = 0
   end type series_t
 
   !> A CSV file, held by rank 0. The first column is the step.
   type :: table_t
     character(PATH_LEN) :: path = ''
-    integer :: unit = -1
+    character(:), allocatable :: added     ! rows not handed over yet
     integer :: rows = 0                    ! kept from an earlier run
   end type table_t
 
   interface num
     module procedure num_real, num_int
+  end interface
+
+  integer(c_int64_t), parameter :: AT_END = -1, WHOLE_FILE = -2          ! as in nagi_writer.c
+
+  interface
+    integer(c_int) function nagi_writer_put(path, offset, data, size) bind(C)
+      import :: c_int, c_char, c_int64_t, c_ptr
+      character(kind=c_char), intent(in) :: path(*)
+      integer(c_int64_t), value :: offset, size
+      type(c_ptr), value :: data
+    end function nagi_writer_put
+    integer(c_int) function nagi_writer_wait() bind(C)
+      import :: c_int
+    end function nagi_writer_wait
+    subroutine nagi_writer_error(text, n) bind(C)
+      import :: c_int, c_char
+      character(kind=c_char), intent(out) :: text(*)
+      integer(c_int), value :: n
+    end subroutine nagi_writer_error
   end interface
 
 contains
@@ -84,12 +108,49 @@ contains
     h(HEADER_BYTES:HEADER_BYTES) = new_line('a')
   end function npy_header
 
+  ! ---- the background thread, used by rank 0 alone -------------------
+
+  subroutine put_text(path, offset, text)
+    character(*), intent(in) :: path
+    integer(c_int64_t), intent(in) :: offset
+    character(*), intent(in), target :: text
+    if (len(text) == 0) return
+    call check_writer(nagi_writer_put(trim(path)//c_null_char, offset, c_loc(text), int(len(text), c_int64_t)))
+  end subroutine put_text
+
+  subroutine put_reals(path, offset, a)
+    character(*), intent(in) :: path
+    integer(c_int64_t), intent(in) :: offset
+    real(sp), intent(in), contiguous, target :: a(:)
+    call check_writer(nagi_writer_put(trim(path)//c_null_char, offset, c_loc(a), 4*size(a, kind=c_int64_t)))
+  end subroutine put_reals
+
+  !> Give a small file new contents.
+  subroutine replace_text(path, text)
+    character(*), intent(in) :: path, text
+    call put_text(path, WHOLE_FILE, text)
+  end subroutine replace_text
+
+  !> Wait until everything handed over so far is written.
+  subroutine finish_writing()
+    call check_writer(nagi_writer_wait())
+  end subroutine finish_writing
+
+  subroutine check_writer(failed)
+    integer(c_int), intent(in) :: failed
+    character(PATH_LEN + 200) :: text
+    if (failed == 0) return
+    call nagi_writer_error(text, len(text))
+    call fatal(text)
+  end subroutine check_writer
+
   !> Start a series, or go on with the first `keep` records of an existing one.
   subroutine open_series(s, path, shape, keep)
     type(series_t), intent(out) :: s
     character(*), intent(in) :: path
     integer, intent(in) :: shape(:), keep
     logical :: there
+    integer :: unit
     s%path = path
     s%shape = pack(shape, shape > 1)
     if (size(s%shape) == 0) s%shape = [1]
@@ -97,24 +158,20 @@ contains
     inquire (file=path, exist=there)
     if (keep > 0 .and. there) then
       s%count = keep
-      open (newunit=s%unit, file=path, access='stream', form='unformatted', status='old', action='readwrite')
+      open (newunit=unit, file=path, access='stream', form='unformatted', status='old', action='readwrite')
     else
-      open (newunit=s%unit, file=path, access='stream', form='unformatted', status='replace')
+      open (newunit=unit, file=path, access='stream', form='unformatted', status='replace')
     end if
-    write (s%unit, pos=1) npy_header('<f4', [s%shape, s%count])
-    flush (s%unit)
+    write (unit, pos=1) npy_header('<f4', [s%shape, s%count])
+    close (unit)
   end subroutine open_series
 
   subroutine append_series(s, a)
     type(series_t), intent(inout) :: s
     real(dp), intent(in) :: a(:)
-    integer(i8) :: at
-    at = HEADER_BYTES + 1 + 4_i8*size(a, kind=i8)*s%count
-    write (s%unit, pos=at) real(a, sp)
-    flush (s%unit)
+    call put_reals(s%path, HEADER_BYTES + 4*size(a, kind=c_int64_t)*s%count, real(a, sp))
     s%count = s%count + 1
-    write (s%unit, pos=1) npy_header('<f4', [s%shape, s%count])
-    flush (s%unit)
+    call put_text(s%path, 0_c_int64_t, npy_header('<f4', [s%shape, s%count]))
   end subroutine append_series
 
   ! ---- arrays over all cells, written and read by all ranks ----------
@@ -361,25 +418,27 @@ contains
       end do
       close (unit)
     end if
-    open (newunit=t%unit, file=path, status='replace', action='write', recl=8192)
-    write (t%unit, '(a)') header
+    open (newunit=unit, file=path, status='replace', action='write', recl=8192)
+    write (unit, '(a)') header
     do i = 1, n
-      write (t%unit, '(a)') trim(kept(i))
+      write (unit, '(a)') trim(kept(i))
     end do
-    flush (t%unit)
+    close (unit)
+    t%added = ''
     t%rows = n
   end subroutine open_table
 
   subroutine add_row(t, row)
-    type(table_t), intent(in) :: t
+    type(table_t), intent(inout) :: t
     character(*), intent(in) :: row
-    write (t%unit, '(a)') row
+    t%added = t%added//row//new_line('a')
   end subroutine add_row
 
-  !> Hand the rows so far to the file system.
+  !> Have the rows added so far written.
   subroutine flush_table(t)
-    type(table_t), intent(in) :: t
-    flush (t%unit)
+    type(table_t), intent(inout) :: t
+    call put_text(t%path, AT_END, t%added)
+    t%added = ''
   end subroutine flush_table
 
 end module nagi_output

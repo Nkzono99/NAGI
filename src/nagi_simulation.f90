@@ -708,30 +708,33 @@ contains
     s = s//']'
   end function axes_list
 
-  !> status.json: the last word on whether a run finished.
+  !> status.json: the last word on whether a run finished, written after everything else.
   subroutine write_status(sim, state)
     type(simulation_t), intent(inout) :: sim
     character(*), intent(in) :: state
     real(dp) :: seconds(6), slowest(6)
+    character(1), parameter :: nl = new_line('a')
     integer(i8) :: updates
-    integer :: u, ierr
+    integer :: ierr
     sim%told = wall_time()
+    if (state /= 'running' .and. sim%dom%rank == 0) then
+      call finish_writing()
+      sim%seconds(T_OUTPUT) = sim%seconds(T_OUTPUT) + wall_time() - sim%told
+    end if
     seconds = [sim%seconds, wall_time() - sim%began]
     call MPI_Reduce(seconds, slowest, 6, MPI_DOUBLE_PRECISION, MPI_MAX, 0, sim%dom%comm, ierr)
     call MPI_Reduce(sim%updates, updates, 1, MPI_INTEGER8, MPI_SUM, 0, sim%dom%comm, ierr)
     if (sim%dom%rank /= 0) return
-    open (newunit=u, file=trim(sim%cfg%output)//'/status.json', status='replace', action='write')
-    write (u, '(a)') '{'
-    write (u, '(a)') '  "status": "'//state//'",'
-    write (u, '(a)') '  "first_step": '//num(sim%first_step)//', "step": '//num(sim%step)//', "steps": '//num(sim%cfg%steps) &
-      //', "time": '//num(sim%step*sim%cfg%dt)//','
-    write (u, '(a)') '  "seconds": {"start": '//num(slowest(T_START))//', "space": '//num(slowest(T_SPACE)) &
+    call replace_text(trim(sim%cfg%output)//'/status.json', &
+      '{'//nl//'  "status": "'//state//'",'//nl &
+      //'  "first_step": '//num(sim%first_step)//', "step": '//num(sim%step)//', "steps": '//num(sim%cfg%steps) &
+      //', "time": '//num(sim%step*sim%cfg%dt)//','//nl &
+      //'  "seconds": {"start": '//num(slowest(T_START))//', "space": '//num(slowest(T_SPACE)) &
       //', "field": '//num(slowest(T_FIELD))//', "velocity": '//num(slowest(T_KICK))//', "output": '//num(slowest(T_OUTPUT)) &
-      //', "total": '//num(slowest(6))//'},'
-    write (u, '(a)') '  "cell_updates_per_second": '//num(updates/max(slowest(T_SPACE) + slowest(T_KICK), 1.0e-9_dp))
-    write (u, '(a)') '}'
-    close (u)
+      //', "total": '//num(slowest(6))//'},'//nl &
+      //'  "cell_updates_per_second": '//num(updates/max(slowest(T_SPACE) + slowest(T_KICK), 1.0e-9_dp))//nl//'}'//nl)
     if (state == 'running') return
+    call finish_writing()
     write (output_unit, '(a,i0,a,i0,a)') 'nagi-sim: '//state//' at step ', sim%step, ' of ', sim%cfg%steps, '.'
     write (output_unit, '(a,f10.2,a,5(a,f10.2))') '  wall time', slowest(6), ' s:', ' start', slowest(T_START), ' space', &
       slowest(T_SPACE), ' velocity', slowest(T_KICK), ' field', slowest(T_FIELD), ' output', slowest(T_OUTPUT)
@@ -787,6 +790,8 @@ contains
     end do
     call MPI_Reduce(flux, total, size(flux), MPI_DOUBLE_PRECISION, MPI_SUM, 0, sim%dom%comm, ierr)
     if (sim%dom%rank == 0) then
+      ! A run that goes on from here finds the tables and the series complete up to this step.
+      call finish_writing()
       open (newunit=u, file=dir//'/state.txt', status='replace', action='write', iostat=stat, recl=8192)
       if (stat /= 0) call fatal('cannot write '//dir//'/state.txt')
       write (u, '(a)') 'nagi checkpoint 1'

@@ -1,6 +1,7 @@
 !> Kinds, constants and error handling shared by every module.
 module nagi_base
   use, intrinsic :: iso_fortran_env, only: real64, real32, int64, int8, output_unit, error_unit
+  use, intrinsic :: iso_c_binding, only: c_int
   use mpi
   implicit none
   private
@@ -14,6 +15,12 @@ module nagi_base
     module procedure itoa_i4, itoa_i8
   end interface
 
+  interface
+    integer(c_int) function nagi_writer_wait() bind(C)
+      import :: c_int
+    end function nagi_writer_wait
+  end interface
+
 contains
 
   !> Stop every rank. Any rank may call it.
@@ -23,6 +30,7 @@ contains
     call MPI_Comm_rank(MPI_COMM_WORLD, rank, ierr)
     write (error_unit, '(a,i0,2a)') 'nagi-sim: error (rank ', rank, '): ', trim(message)
     flush (error_unit)
+    ierr = nagi_writer_wait()              ! the last rows may tell why
     call MPI_Abort(MPI_COMM_WORLD, 1, ierr)
     stop 1
   end subroutine fatal

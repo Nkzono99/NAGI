@@ -28,3 +28,8 @@ main = "nagi_sim.f90"
 name = "test-advect"
 source-dir = "test"
 main = "test_advect.f90"
+
+[[test]]
+name = "test-writer"
+source-dir = "test"
+main = "test_writer.f90"

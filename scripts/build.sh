@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build NAGI with fpm. Usage: scripts/build.sh [build|test|install] [fpm arguments]
-#   build    puts nagi-sim and test-advect in build/PROFILE/bin
+#   build    puts nagi-sim, test-advect and test-writer in build/PROFILE/bin
 #   test     builds and runs the Fortran test
 #   install  copies nagi-sim to PREFIX/bin
 #   FC       MPI compiler wrapper (default: mpiifx, else mpiifort, else mpifort, else mpif90)
@@ -87,8 +87,9 @@ case "$action" in
     "$fpm" build --tests "$@"
     # fpm names its directories after the compiler flags; ask it for the paths.
     mkdir -p "$bin"
-    for kind in run test; do
-      cp -p "$("$fpm" "$kind" --runner echo 2>/dev/null | grep -E '/(nagi-sim|test-advect) *$' | tail -1 | xargs)" "$bin/"
+    for name in nagi-sim test-advect test-writer; do
+      kind=test; [[ $name == nagi-sim ]] && kind=run
+      cp -p "$("$fpm" "$kind" --runner echo 2>/dev/null | grep -E "/$name *\$" | tail -1 | xargs)" "$bin/"
     done
     ls -l "$bin" ;;
   install)
