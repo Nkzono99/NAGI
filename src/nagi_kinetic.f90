@@ -291,10 +291,11 @@ contains
     real(dp), intent(inout) :: charge(0:, :)
     logical, intent(in) :: count
     real(dp), allocatable :: coef(:, :), gain(:, :), give(:, :), q(:, :, :), moved(:, :, :), part(:, :)
-    integer, allocatable :: sgn(:), shift(:), mirror(:), req(:), group(:), missing(:), which(:)
+    integer, allocatable :: sgn(:), shift(:), mirror(:), req(:), group(:), missing(:), which(:), ready(:)
     type(seam_t) :: seam(2)
     integer :: beyond(2), h, nl, nc, t, ic, k, w, m, c, i, g, ng, wide, side, nrecv, nsend, left, ndone, me, nthread, some, ierr
     integer(i8) :: n1, n2                          ! values per line beyond the lower and the upper end
+    integer(i8) :: upper, above                    ! where parcels of the other end start in received and sent
     real(dp) :: a, unit, area
     logical :: talks, early
     h = dom%h(d)
@@ -321,8 +322,13 @@ contains
     talks = dom%dims(d) > 1
     n1 = seam(1)%n
     n2 = seam(2)%n
-    call reserve(received, (n1 + n2)*nl + 1)
-    call reserve(sent, merge((n1 + n2)*nl, 0_i8, talks) + 1)
+    ! Lines that end at a wall at the border need nothing from beyond it.
+    associate (crossing => dom%walls(d)%crossing(nl + 1, :))
+      upper = n1*crossing(1)
+      above = merge(n2*crossing(1), 0_i8, talks)
+      call reserve(received, upper + n2*crossing(2) + 1)
+      call reserve(sent, merge(above + n1*crossing(2), 0_i8, talks) + 1)
+    end associate
     allocate (gain(nc, dom%walls(d)%n), give(nc, dom%walls(d)%n), part(merge(dom%nfluid, 0, count), nc))
     gain = 0
     give = 0
@@ -343,12 +349,12 @@ contains
     if (talks) then
       do g = 1, ng
         do side = 1, 2
-          if (dom%nbr(side, d) == MPI_PROC_NULL) cycle
+          if (dom%nbr(side, d) == MPI_PROC_NULL .or. crossings(g, side) == 0) cycle
           nrecv = nrecv + 1
           group(nrecv) = g
           missing(g) = missing(g) + 1
-          call MPI_Irecv(received(merge(0_i8, n1*nl, side == 1) + int(g - 1, i8)*wide*seam(side)%n + 1), &
-                         lines(g)*seam(side)%n, MPI_DOUBLE_PRECISION, dom%nbr(side, d), 40 + side, dom%comm, req(nrecv), ierr)
+          call MPI_Irecv(received(at(first(g), side)), crossings(g, side)*seam(side)%n, MPI_DOUBLE_PRECISION, &
+                         dom%nbr(side, d), 40 + side, dom%comm, req(nrecv), ierr)
         end do
       end do
     end if
@@ -364,8 +370,7 @@ contains
     if (any(beyond == PARCEL)) then
       !$omp do schedule(static)
       do t = 1, nl
-        call fill_parcels(p, dom, d, t, seam, mirror, received((t - 1)*n1 + 1), received(n1*nl + (t - 1)*n2 + 1), &
-                          sent(merge((t - 1)*n2, 0_i8, talks) + 1), sent(merge(n2*nl + (t - 1)*n1, 0_i8, talks) + 1))
+        call fill_parcels(p, dom, d, t, seam, mirror, received(at(t, 1)), received(at(t, 2)), sent(from(t, 1)), sent(from(t, 2)))
       end do
       !$omp end do
     end if
@@ -374,11 +379,10 @@ contains
       nsend = 0
       do g = 1, ng
         do side = 1, 2
-          if (dom%nbr(side, d) == MPI_PROC_NULL) cycle
+          if (dom%nbr(side, d) == MPI_PROC_NULL .or. crossings(g, side) == 0) cycle
           nsend = nsend + 1
-          call MPI_Isend(sent(merge(0_i8, n2*nl, side == 1) + int(g - 1, i8)*wide*seam(3 - side)%n + 1), &
-                         lines(g)*seam(3 - side)%n, MPI_DOUBLE_PRECISION, dom%nbr(side, d), 43 - side, dom%comm, &
-                         req(nrecv + nsend), ierr)
+          call MPI_Isend(sent(from(first(g), side)), crossings(g, side)*seam(3 - side)%n, MPI_DOUBLE_PRECISION, &
+                         dom%nbr(side, d), 43 - side, dom%comm, req(nrecv + nsend), ierr)
         end do
       end do
       if (.not. early) call MPI_Waitall(nrecv + nsend, req, MPI_STATUSES_IGNORE, ierr)
@@ -388,26 +392,33 @@ contains
       ! One thread sees to the messages and hands out the lines that have what they need.
       !$omp master
       left = nrecv
-      do while (left > 0)
+      ready = pack([(g, g=1, ng)], missing == 0)
+      do
+        do i = 1, size(ready)
+          g = ready(i)
+          do k = 1, nc, some
+            !$omp task firstprivate(g, k) private(me, t, ic)
+            me = 1
+            !$ me = omp_get_thread_num() + 1
+            do t = first(g), first(g + 1) - 1
+              do ic = k, min(k + some - 1, nc)
+                call sweep_line(p, dom, d, t, ic, coef, sgn, shift, seam, beyond, received(at(t, 1)), received(at(t, 2)), &
+                                gain, give, q(1, 0, me), moved(1, 0, me), m, count, part)
+              end do
+            end do
+            !$omp end task
+          end do
+        end do
+        if (left == 0) exit
         call MPI_Waitsome(nrecv + nsend, req, ndone, which, MPI_STATUSES_IGNORE, ierr)
+        deallocate (ready)
+        allocate (ready(0))
         do i = 1, ndone
           if (which(i) > nrecv) cycle
           left = left - 1
           g = group(which(i))
           missing(g) = missing(g) - 1
-          if (missing(g) > 0) cycle
-          do k = 1, nc, some
-            !$omp task firstprivate(g, k) private(me, t, ic)
-            me = 1
-            !$ me = omp_get_thread_num() + 1
-            do t = (g - 1)*wide + 1, (g - 1)*wide + lines(g)
-              do ic = k, min(k + some - 1, nc)
-                call sweep_line(p, dom, d, t, ic, coef, sgn, shift, seam, beyond, received((t - 1)*n1 + 1), &
-                                received(n1*nl + (t - 1)*n2 + 1), gain, give, q(1, 0, me), moved(1, 0, me), m, count, part)
-              end do
-            end do
-            !$omp end task
-          end do
+          if (missing(g) == 0) ready = [ready, g]
         end do
       end do
       call MPI_Waitall(nrecv + nsend, req, MPI_STATUSES_IGNORE, ierr)
@@ -418,8 +429,8 @@ contains
       do t = 1, nl
         do ic = 1, nc
           if (taker(t, ic) /= me) cycle
-          call sweep_line(p, dom, d, t, ic, coef, sgn, shift, seam, beyond, received((t - 1)*n1 + 1), &
-                          received(n1*nl + (t - 1)*n2 + 1), gain, give, q(1, 0, me), moved(1, 0, me), m, count, part)
+          call sweep_line(p, dom, d, t, ic, coef, sgn, shift, seam, beyond, received(at(t, 1)), received(at(t, 2)), &
+                          gain, give, q(1, 0, me), moved(1, 0, me), m, count, part)
         end do
       end do
       !$omp barrier
@@ -447,10 +458,30 @@ contains
       end associate
     end do
   contains
-    pure integer function lines(g)
+    !> First line of a group; that of group ng+1 is nl+1.
+    pure integer function first(g)
       integer, intent(in) :: g
-      lines = min(wide, nl - (g - 1)*wide)
-    end function lines
+      first = min((g - 1)*wide, nl) + 1
+    end function first
+
+    !> Lines of a group that go on beyond an end of the block.
+    pure integer function crossings(g, side)
+      integer, intent(in) :: g, side
+      crossings = dom%walls(d)%crossing(first(g + 1), side) - dom%walls(d)%crossing(first(g), side)
+    end function crossings
+
+    !> Where the parcel from beyond an end of line t starts in received.
+    pure integer(i8) function at(t, side)
+      integer, intent(in) :: t, side
+      at = merge(0_i8, upper, side == 1) + merge(n1, n2, side == 1)*dom%walls(d)%crossing(t, side) + 1
+    end function at
+
+    !> Where the parcel for the neighbour at an end of line t starts in sent.
+    pure integer(i8) function from(t, side)
+      integer, intent(in) :: t, side
+      from = 1
+      if (talks) from = merge(0_i8, above, side == 1) + merge(n2, n1, side == 1)*dom%walls(d)%crossing(t, side) + 1
+    end function from
 
     !> The thread that sweeps chunk ic of line t, 0 if the line has no fluid.
     pure integer function taker(t, ic)
@@ -528,7 +559,9 @@ contains
     integer :: k, c, st
     st = dom%stride(d)
     c = dom%line0(t, d)
-    if (dom%nbr(1, d) /= MPI_PROC_NULL) then
+    if (.not. dom%walls(d)%open(t, 1)) then
+      continue
+    else if (dom%nbr(1, d) /= MPI_PROC_NULL) then
       do k = 1, size_of(seam(2))
         call copy_piece(seam(2), k, p%f(1, dom%slot(c + (seam(2)%layer(k) - 1)*st)), to_below)
       end do
@@ -537,7 +570,9 @@ contains
         call copy_mirrored(seam(1), k, p%f(1, dom%slot(c + (seam(1)%layer(k) - 1)*st)), below)
       end do
     end if
-    if (dom%nbr(2, d) /= MPI_PROC_NULL) then
+    if (.not. dom%walls(d)%open(t, 2)) then
+      continue
+    else if (dom%nbr(2, d) /= MPI_PROC_NULL) then
       do k = 1, size_of(seam(1))
         call copy_piece(seam(1), k, p%f(1, dom%slot(c + (dom%n(d) - seam(1)%layer(k))*st)), to_above)
       end do
@@ -609,10 +644,12 @@ contains
     out_lo = in_lo + 2
     out_hi = in_lo + 4
     do k = seam(1)%start(ic), seam(1)%start(ic + 1) - 1
+      if (.not. dom%walls(d)%open(t, 1)) exit
       j = seam(1)%layer(k)
       call take_piece(seam(1), k, beyond(1), below, p%f(1, dom%slot(c0 + (n - j)*st)), q(1, h + 1 - j))
     end do
     do k = seam(2)%start(ic), seam(2)%start(ic + 1) - 1
+      if (.not. dom%walls(d)%open(t, 2)) exit
       j = seam(2)%layer(k)
       call take_piece(seam(2), k, beyond(2), above, p%f(1, dom%slot(c0 + (j - 1)*st)), q(1, h + n + j))
     end do

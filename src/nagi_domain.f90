@@ -24,6 +24,10 @@ module nagi_domain
     ! A run a..b ends at a wall (lo, hi > 0) or at the end of the ghost layers (0).
     integer, allocatable :: start(:), a(:), b(:), lo(:), hi(:)
     integer, allocatable :: before(:)     ! fluid cells of this block in the lines before line t
+    ! Line t goes on beyond the lower (side 1) or upper end of the block, with fluid on both sides of the
+    ! border: then open(t, side), and crossing(t, side) such lines come before it.
+    logical, allocatable :: open(:, :)
+    integer, allocatable :: crossing(:, :)
   end type walls_t
 
   type :: domain_t
@@ -132,6 +136,7 @@ contains
     do d = 1, cfg%ndim
       call find_walls(dom, cfg, d)
       call find_runs(dom, cfg, d)
+      call find_crossings(dom, cfg, d)
     end do
   contains
     pure integer function cell(a, b, c)
@@ -143,16 +148,16 @@ contains
   ! ---- the cut into blocks ------------------------------------------
 
   !> Choose dims and the borders of the blocks. Work means fluid cells: a sweep passes over solid ones,
-  !> which only take part in messages and in the field solver.
+  !> which only take part in the field solver.
   subroutine cut_grid(dom, cfg)
     type(domain_t), intent(inout) :: dom
     type(config_t), intent(in) :: cfg
-    integer :: a, b, c, n, k, d, t(3), ierr
+    integer :: a, b, n, k, d, t(3), rank, ierr
     integer, allocatable :: dims(:, :), border(:, :)
-    real(dp), allocatable :: halo(:), least(:)
-    real(dp) :: best, largest, mean
+    real(dp), allocatable :: cost(:)
     integer(i1), allocatable :: work(:, :, :)
     call MPI_Comm_size(MPI_COMM_WORLD, dom%nranks, ierr)
+    call MPI_Comm_rank(MPI_COMM_WORLD, rank, ierr)
     n = dom%nranks
     if (all(cfg%ranks(1:cfg%ndim) > 0)) then
       if (product(cfg%ranks) /= n) call input_error('grid.ranks multiply to '//itoa(product(cfg%ranks))// &
@@ -177,51 +182,83 @@ contains
       if (size(dims, 2) == 0) call input_error(itoa(n)//' MPI ranks do not fit the grid: a sweep reads ' &
           //itoa(maxval(dom%h))//' ghost cells, and a block cannot be narrower; use fewer ranks or a smaller dt')
     end if
-    allocate (work(dom%nglob(1), dom%nglob(2), dom%nglob(3)))
+    allocate (work(dom%nglob(1), dom%nglob(2), dom%nglob(3)), cost(size(dims, 2)))
     work = FLUID_WORK
     if (cfg%balance) where (dom%solid /= 0) work = SOLID_WORK
-    mean = sum(int(work, i8))/real(n, dp)
-    allocate (halo(size(dims, 2)), least(size(dims, 2)))
-    do k = 1, size(dims, 2)
-      halo(k) = sum(2.0_dp*dom%h*dims(:, k)/dom%nglob, mask=dims(:, k) > 1)
-      least(k) = (1 + halo(k))*mean
-    end do
-    ! The slowest rank counts, with its ghost cells. Try the most promising cuts first.
-    best = huge(best)
-    do
-      k = minloc(least, dim=1)
-      if (least(k) >= best) exit
-      call place_borders(work, dims(:, k), dom%h, border, largest)
-      if ((1 + halo(k))*largest < best*(1 - 1.0e-12_dp)) then
-        best = (1 + halo(k))*largest
-        dom%dims = dims(:, k)
-        dom%border = border
-      end if
-      least(k) = huge(best)
-      if (all(least >= huge(best))) exit
-    end do
+    ! The ranks try the cuts side by side.
+    cost = 0
+    if (size(cost) > 1) then
+      do k = 1 + rank, size(cost), n
+        call place_borders(work, dims(:, k), dom%h, border)
+        cost(k) = slowest_block(work, border, dims(:, k), dom%h, dom%periodic)
+      end do
+      call MPI_Allreduce(MPI_IN_PLACE, cost, size(cost), MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
+    end if
+    k = minloc(cost, dim=1)
+    dom%dims = dims(:, k)
+    call place_borders(work, dom%dims, dom%h, dom%border)
   end subroutine cut_grid
+
+  !> Work of the block that takes longest: its cells, and those it reads from its neighbours. A line that
+  !> crosses a border with fluid on both sides costs each of the two blocks about h cells.
+  real(dp) function slowest_block(work, border, dims, h, periodic)
+    integer(i1), intent(in) :: work(:, :, :)
+    integer, intent(in) :: border(0:, :), dims(3), h(3)
+    logical, intent(in) :: periodic(3)
+    integer(i8) :: total(dims(1), dims(2), dims(3))
+    integer :: block(maxval(shape(work)), 3), i, j, k, d, m, a(3), b(3), next(3)
+    do d = 1, 3
+      do m = 1, dims(d)
+        block(border(m - 1, d) + 1:border(m, d), d) = m
+      end do
+    end do
+    total = 0
+    do k = 1, size(work, 3)
+      do j = 1, size(work, 2)
+        do i = 1, size(work, 1)
+          a = [block(i, 1), block(j, 2), block(k, 3)]
+          total(a(1), a(2), a(3)) = total(a(1), a(2), a(3)) + work(i, j, k)
+          if (work(i, j, k) /= FLUID_WORK) cycle
+          do d = 1, 3
+            if (dims(d) == 1) cycle
+            next = [i, j, k]
+            if (next(d) /= border(a(d), d)) cycle
+            next(d) = next(d) + 1
+            if (next(d) > size(work, d)) then
+              if (.not. periodic(d)) cycle
+              next(d) = 1
+            end if
+            if (work(next(1), next(2), next(3)) /= FLUID_WORK) cycle
+            b = a
+            b(d) = block(next(d), d)
+            total(a(1), a(2), a(3)) = total(a(1), a(2), a(3)) + h(d)*FLUID_WORK
+            total(b(1), b(2), b(3)) = total(b(1), b(2), b(3)) + h(d)*FLUID_WORK
+          end do
+        end do
+      end do
+    end do
+    slowest_block = real(maxval(total), dp)
+  end function slowest_block
 
   !> Borders that leave the largest block the least work, no block narrower than h. Where borders along
   !> the other directions are given, the best along one can be found; take the directions in turn.
-  subroutine place_borders(work, dims, h, border, largest)
+  subroutine place_borders(work, dims, h, border)
     integer(i1), intent(in) :: work(:, :, :)
     integer, intent(in) :: dims(3), h(3)
     integer, allocatable, intent(out) :: border(:, :)
-    real(dp), intent(out) :: largest
     integer(i8), allocatable :: s(:, :)
     integer, allocatable :: line(:)
     integer :: d, k, pass
-    real(dp) :: old, now
+    real(dp) :: old, now, largest
     allocate (border(0:maxval(dims), 3))
     do d = 1, 3
       border(:, d) = size(work, d)
       border(0:dims(d), d) = [(even_border(size(work, d), dims(d), k), k=0, dims(d))]
     end do
+    if (all(work == FLUID_WORK)) return
     d = maxloc(dims, dim=1)
     call add_up(work, border, dims, d, s)
     largest = heaviest(s, border(0:dims(d), d))
-    if (all(work == work(1, 1, 1))) return
     do pass = 1, 20
       old = largest
       do d = 1, 3
@@ -640,6 +677,28 @@ contains
       end do
     end associate
   end subroutine find_runs
+
+  subroutine find_crossings(dom, cfg, d)
+    type(domain_t), intent(inout) :: dom
+    type(config_t), intent(in) :: cfg
+    integer, intent(in) :: d
+    integer :: t, side, idx(3), inside, outside
+    associate (w => dom%walls(d))
+      allocate (w%open(dom%nline(d), 2), w%crossing(dom%nline(d) + 1, 2))
+      w%crossing(1, :) = 0
+      do side = 1, 2
+        do t = 1, dom%nline(d)
+          idx = line_index(dom, d, t)
+          idx(d) = dom%off(d) + merge(1, dom%n(d), side == 1)
+          inside = occupant(dom, cfg, idx)
+          idx(d) = idx(d) + 2*side - 3
+          outside = occupant(dom, cfg, idx)
+          w%open(t, side) = inside == 0 .and. outside == 0
+          w%crossing(t + 1, side) = w%crossing(t, side) + merge(1, 0, w%open(t, side))
+        end do
+      end do
+    end associate
+  end subroutine find_crossings
 
   ! ---- communication of spatial arrays -------------------------------
 

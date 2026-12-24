@@ -18,7 +18,7 @@ module nagi_simulation
   public :: simulation_t, setup, run, report_plan, NAGI_VERSION
 
   character(*), parameter :: NAGI_VERSION = '0.1.0'
-  integer, parameter :: T_SPACE = 1, T_FIELD = 2, T_KICK = 3, T_OUTPUT = 4
+  integer, parameter :: T_SPACE = 1, T_FIELD = 2, T_KICK = 3, T_OUTPUT = 4, T_START = 5
 
   type :: simulation_t
     type(config_t) :: cfg
@@ -38,7 +38,7 @@ module nagi_simulation
     integer :: first_step = 0
     real(dp) :: told = 0                       ! when status.json was last written
     integer :: slot = 0
-    real(dp) :: seconds(4) = 0, began = 0
+    real(dp) :: seconds(5) = 0, began = 0
     integer(i8) :: updates = 0
     ! Output (rank 0)
     type(table_t) :: history, fluxes, surfaces, steps
@@ -160,6 +160,10 @@ contains
         call update_field(sim)
         call write_output(sim, .true.)
       end if
+      ! Ranks that started late are waited for here, not in the first step.
+      call MPI_Barrier(sim%dom%comm, ierr)
+      sim%seconds = 0
+      sim%seconds(T_START) = wall_time() - sim%began
       stopping = .false.
       do n = sim%step + 1, cfg%steps
         call move_space(sim, merge(0.5_dp, 1.0_dp, sim%synced)*cfg%dt, mod(n, 2) == 0)
@@ -708,12 +712,12 @@ contains
   subroutine write_status(sim, state)
     type(simulation_t), intent(inout) :: sim
     character(*), intent(in) :: state
-    real(dp) :: seconds(5), slowest(5)
+    real(dp) :: seconds(6), slowest(6)
     integer(i8) :: updates
     integer :: u, ierr
     sim%told = wall_time()
     seconds = [sim%seconds, wall_time() - sim%began]
-    call MPI_Reduce(seconds, slowest, 5, MPI_DOUBLE_PRECISION, MPI_MAX, 0, sim%dom%comm, ierr)
+    call MPI_Reduce(seconds, slowest, 6, MPI_DOUBLE_PRECISION, MPI_MAX, 0, sim%dom%comm, ierr)
     call MPI_Reduce(sim%updates, updates, 1, MPI_INTEGER8, MPI_SUM, 0, sim%dom%comm, ierr)
     if (sim%dom%rank /= 0) return
     open (newunit=u, file=trim(sim%cfg%output)//'/status.json', status='replace', action='write')
@@ -721,15 +725,16 @@ contains
     write (u, '(a)') '  "status": "'//state//'",'
     write (u, '(a)') '  "first_step": '//num(sim%first_step)//', "step": '//num(sim%step)//', "steps": '//num(sim%cfg%steps) &
       //', "time": '//num(sim%step*sim%cfg%dt)//','
-    write (u, '(a)') '  "seconds": {"space": '//num(slowest(T_SPACE))//', "field": '//num(slowest(T_FIELD)) &
-      //', "velocity": '//num(slowest(T_KICK))//', "output": '//num(slowest(T_OUTPUT))//', "total": '//num(slowest(5))//'},'
+    write (u, '(a)') '  "seconds": {"start": '//num(slowest(T_START))//', "space": '//num(slowest(T_SPACE)) &
+      //', "field": '//num(slowest(T_FIELD))//', "velocity": '//num(slowest(T_KICK))//', "output": '//num(slowest(T_OUTPUT)) &
+      //', "total": '//num(slowest(6))//'},'
     write (u, '(a)') '  "cell_updates_per_second": '//num(updates/max(slowest(T_SPACE) + slowest(T_KICK), 1.0e-9_dp))
     write (u, '(a)') '}'
     close (u)
     if (state == 'running') return
     write (output_unit, '(a,i0,a,i0,a)') 'nagi-sim: '//state//' at step ', sim%step, ' of ', sim%cfg%steps, '.'
-    write (output_unit, '(a,f10.2,a,4(a,f10.2))') '  wall time', slowest(5), ' s:', ' space', slowest(T_SPACE), ' velocity', &
-      slowest(T_KICK), ' field', slowest(T_FIELD), ' output', slowest(T_OUTPUT)
+    write (output_unit, '(a,f10.2,a,5(a,f10.2))') '  wall time', slowest(6), ' s:', ' start', slowest(T_START), ' space', &
+      slowest(T_SPACE), ' velocity', slowest(T_KICK), ' field', slowest(T_FIELD), ' output', slowest(T_OUTPUT)
     write (output_unit, '(a,f10.1,a)') '  one-dimensional shifts', &
       updates/max(slowest(T_SPACE) + slowest(T_KICK), 1.0e-9_dp)*1.0e-6_dp, ' million cells per second'
   end subroutine write_status
