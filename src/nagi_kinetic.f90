@@ -294,9 +294,13 @@ contains
     h = dom%h(d)
     nl = dom%nline(d)
     nc = size(p%chunk) - 1
-    m = spaced(maxval(p%chunk(2:) - p%chunk(:nc)))
     allocate (coef(spaced(p%nv), NCOEF), sgn(p%nv), shift(p%nv))
-    call shift_coefs(p%nv, p%v(:, d)*(dt/dom%dx(d)), sgn, shift, coef, size(coef, 1))
+    !$omp parallel do private(i, m) schedule(static)
+    do ic = 1, nc
+      i = p%chunk(ic)
+      m = p%chunk(ic + 1) - i
+      call shift_coefs(m, p%v(i:i + m - 1, d)*(dt/dom%dx(d)), sgn(i), shift(i), coef(i, 1), size(coef, 1))
+    end do
     do side = 1, 2
       if (dom%dims(d) == 1 .and. dom%periodic(d)) then
         beyond(side) = OTHER_END
@@ -307,6 +311,7 @@ contains
       end if
       call plan_seam(seam(side), p, d, h, sgn, shift, side)
     end do
+    m = spaced(maxval(p%chunk(2:) - p%chunk(:nc)))
     talks = dom%dims(d) > 1
     n1 = seam(1)%n
     n2 = seam(2)%n
@@ -315,9 +320,12 @@ contains
     allocate (gain(nc, dom%walls(d)%n), give(nc, dom%walls(d)%n), part(merge(dom%ncell, 0, count), nc))
     gain = 0
     give = 0
-    mirror = [(i, i=1, p%nv)]
-    i = product(p%cfg%nv(1:d - 1))
-    mirror = mirror + (p%cfg%nv(d) - 1 - 2*mod((mirror - 1)/i, p%cfg%nv(d)))*i
+    allocate (mirror(0))
+    if (any(dom%reflect(:, d))) then
+      mirror = [(i, i=1, p%nv)]
+      i = product(p%cfg%nv(1:d - 1))
+      mirror = mirror + (p%cfg%nv(d) - 1 - 2*mod((mirror - 1)/i, p%cfg%nv(d)))*i
+    end if
     ! Lines travel in groups, so that work on the first can begin while others are on their way.
     wide = max((nl + MAX_MESSAGES - 1)/MAX_MESSAGES, MESSAGE_VALUES/max(seam(1)%n, seam(2)%n))
     wide = min(wide, nl, huge(1)/max(seam(1)%n, seam(2)%n))
