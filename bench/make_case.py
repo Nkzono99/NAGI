@@ -1,4 +1,4 @@
-"""Inputs for speed measurements: python bench/make_case.py DIR"""
+"""Inputs for speed measurements: python bench/make_case.py DIR [NODES]"""
 
 import sys
 from pathlib import Path
@@ -50,9 +50,26 @@ def write(directory: Path, name: str, cells, nv, steps, ranks=None):
     (directory / f"{name}.toml").write_text(text + f'directory = "out_{name}"\n')
 
 
+def write_nodes(directory: Path, nodes: int):
+    """About 2 x 10^9 phase-space cells: in all, or for each of 1, 2, 4, 8, ... nodes ("weak")."""
+    write(directory, "strong_2d2v", [720, 720], [64, 64], 10)
+    write(directory, "strong_2d3v", [256, 256], [32, 32, 32], 10)
+    write(directory, "strong_3d3v", [64, 64, 64], [20, 20, 20], 10)
+    cells = [64, 64, 64]
+    d = 0
+    while nodes > 1:
+        cells[d] *= 2
+        nodes //= 2
+        d = (d + 1) % 3
+    write(directory, "weak_3d3v", cells, [20, 20, 20], 10)
+
+
 if __name__ == "__main__":
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
+    if len(sys.argv) > 2:
+        write_nodes(out, int(sys.argv[2]))
+        sys.exit()
     write(out, "strong_2d2v", [256, 256], [64, 64], 5)
     write(out, "strong_2d3v", [48, 48], [48, 48, 48], 5)
     write(out, "strong_3d3v", [24, 24, 24], [24, 24, 24], 5)

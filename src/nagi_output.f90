@@ -112,12 +112,13 @@ contains
 
   ! ---- arrays over all cells, written and read by all ranks ----------
 
-  !> a(1:nlead, cell) -> one file with shape (lead..., x1, x2, x3).
-  subroutine write_cells(dom, path, lead, a, single)
+  !> a(1:nlead, slot(cell)) -> one file with shape (lead..., x1, x2, x3).
+  subroutine write_cells(dom, path, lead, a, slot, single)
     type(domain_t), intent(in) :: dom
     character(*), intent(in) :: path
     integer, intent(in) :: lead(:)
     real(dp), intent(in) :: a(:, :)
+    integer, intent(in) :: slot(:)
     logical, intent(in) :: single
     integer :: fh, ierr, element, view, nlead, c, c0, c1, step, rounds, mine, r, base
     integer(MPI_OFFSET_KIND) :: offset
@@ -145,14 +146,17 @@ contains
       c1 = min(r*step, dom%ncell)
       if (single) then
         allocate (buf(nlead, max(c1 - c0, 1)))
-        if (c1 > c0) buf = real(a(1:nlead, c0 + 1:c1), sp)
+        !$omp parallel do schedule(static)
+        do c = 1, c1 - c0
+          buf(:, c) = real(a(1:nlead, slot(c0 + c)), sp)
+        end do
         call MPI_File_write_all(fh, buf, c1 - c0, element, MPI_STATUS_IGNORE, ierr)
         deallocate (buf)
       else
         allocate (whole(nlead, max(c1 - c0, 1)))
         !$omp parallel do schedule(static)
         do c = 1, c1 - c0
-          whole(:, c) = a(1:nlead, c0 + c)
+          whole(:, c) = a(1:nlead, slot(c0 + c))
         end do
         call MPI_File_write_all(fh, whole, c1 - c0, element, MPI_STATUS_IGNORE, ierr)
         deallocate (whole)
@@ -165,13 +169,14 @@ contains
   end subroutine write_cells
 
   !> Read back what write_cells wrote in double precision.
-  subroutine read_cells(dom, path, lead, a)
+  subroutine read_cells(dom, path, lead, a, slot)
     type(domain_t), intent(in) :: dom
     character(*), intent(in) :: path
     integer, intent(in) :: lead(:)
     real(dp), intent(inout) :: a(:, :)
+    integer, intent(in) :: slot(:)
     real(dp), allocatable :: whole(:, :)
-    integer :: fh, ierr, element, view, nlead, c0, c1, step, rounds, mine, r
+    integer :: fh, ierr, element, view, nlead, c, c0, c1, step, rounds, mine, r
     integer(MPI_OFFSET_KIND) :: offset, bytes
     nlead = product(lead)
     call cell_types(dom, nlead, MPI_DOUBLE_PRECISION, element, view)
@@ -191,7 +196,9 @@ contains
       allocate (whole(nlead, max(c1 - c0, 1)))
       call MPI_File_read_all(fh, whole, c1 - c0, element, MPI_STATUS_IGNORE, ierr)
       if (ierr /= MPI_SUCCESS) call fatal('cannot read '//trim(path))
-      a(1:nlead, c0 + 1:c1) = whole(:, 1:c1 - c0)
+      do c = 1, c1 - c0
+        a(1:nlead, slot(c0 + c)) = whole(:, c)
+      end do
       deallocate (whole)
     end do
     call MPI_File_close(fh, ierr)

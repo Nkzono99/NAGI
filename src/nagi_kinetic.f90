@@ -23,7 +23,7 @@ module nagi_kinetic
     integer :: limiter = LIMIT_MP
     real(dp) :: dvol = 1                            ! velocity volume of a cell
     real(dp), allocatable :: v(:, :)                ! (iv, 3) cell centres
-    real(dp), allocatable :: f(:, :)                ! (iv, cell), iv <= nv
+    real(dp), allocatable :: f(:, :)                ! (iv, slot of the cell), iv <= nv; the last slot, of solid cells, is 0
     real(dp), allocatable :: reservoir(:)           ! (iv)
     type(source_t), allocatable :: source(:)
     integer, allocatable :: chunk(:)                ! first velocity of each chunk, and nv+1
@@ -80,7 +80,7 @@ contains
     integer, intent(in) :: is
     type(config_t), intent(in) :: cfg
     type(domain_t), intent(in) :: dom
-    integer :: iv, i, j, k, c, d, m, nc
+    integer :: iv, i, j, k, l, c, d, m, nc
     real(dp) :: x(3), g, e
     p%cfg = cfg%species(is)
     p%nv = product(p%cfg%nv)
@@ -107,9 +107,11 @@ contains
     allocate (p%chunk(nc + 1))
     p%chunk = [(1 + (i - 1)*m, i=1, nc), p%nv + 1]
     p%lead = spaced(p%nv)
-    allocate (p%f(p%lead, dom%ncell))
-    !$omp parallel do private(i, j, k, x, g, e, m, d, iv) schedule(static)
-    do c = 1, dom%ncell
+    allocate (p%f(p%lead, dom%nfluid + 1))
+    !$omp parallel private(c, i, j, k, x, g, e, m, d, iv)
+    !$omp do schedule(static)
+    do l = 1, dom%nfluid
+      c = dom%order(l)
       i = mod(c - 1, dom%n(1)) + 1
       j = mod((c - 1)/dom%n(1), dom%n(2)) + 1
       k = (c - 1)/(dom%n(1)*dom%n(2)) + 1
@@ -123,16 +125,20 @@ contains
         end do
         g = g + e*cos(2*acos(-1.0_dp)*sum(p%cfg%perturbation(m)%mode*x/dom%nglob) + p%cfg%perturbation(m)%phase)
       end do
-      if (p%cfg%empty .or. dom%solid(dom%off(1) + i, dom%off(2) + j, dom%off(3) + k) /= 0) g = 0
+      if (p%cfg%empty) g = 0
       do iv = 1, p%nv
-        p%f(iv, c) = g*p%reservoir(iv)
+        p%f(iv, l) = g*p%reservoir(iv)
       end do
     end do
+    !$omp end do
+    !$omp end parallel
+    p%f(:, dom%nfluid + 1) = 0
     call init_sources(p, is, cfg, dom)
     allocate (p%absorbed(6 + size(cfg%body)), p%emitted(6 + size(cfg%body)))
     p%absorbed = 0
     p%emitted = 0
     allocate (p%density(dom%ncell))
+    p%density = 0
   end subroutine init_plasma
 
   pure real(dp) function sinc(x)
@@ -317,7 +323,7 @@ contains
     n2 = seam(2)%n
     call reserve(received, (n1 + n2)*nl + 1)
     call reserve(sent, merge((n1 + n2)*nl, 0_i8, talks) + 1)
-    allocate (gain(nc, dom%walls(d)%n), give(nc, dom%walls(d)%n), part(merge(dom%ncell, 0, count), nc))
+    allocate (gain(nc, dom%walls(d)%n), give(nc, dom%walls(d)%n), part(merge(dom%nfluid, 0, count), nc))
     gain = 0
     give = 0
     allocate (mirror(0))
@@ -408,19 +414,20 @@ contains
       !$omp end master
       !$omp barrier
     else
-      !$omp do collapse(2) schedule(static)
+      ! The threads share the fluid cells of the lines, not the lines.
       do t = 1, nl
         do ic = 1, nc
+          if (taker(t, ic) /= me) cycle
           call sweep_line(p, dom, d, t, ic, coef, sgn, shift, seam, beyond, received((t - 1)*n1 + 1), &
                           received(n1*nl + (t - 1)*n2 + 1), gain, give, q(1, 0, me), moved(1, 0, me), m, count, part)
         end do
       end do
-      !$omp end do
+      !$omp barrier
     end if
     if (count) then
       !$omp do private(c) schedule(static)
-      do c = 1, dom%ncell
-        p%density(c) = sum(part(c, :))*p%dvol
+      do c = 1, dom%nfluid
+        p%density(dom%order(c)) = sum(part(c, :))*p%dvol
       end do
       !$omp end do
     end if
@@ -444,6 +451,16 @@ contains
       integer, intent(in) :: g
       lines = min(wide, nl - (g - 1)*wide)
     end function lines
+
+    !> The thread that sweeps chunk ic of line t, 0 if the line has no fluid.
+    pure integer function taker(t, ic)
+      integer, intent(in) :: t, ic
+      taker = 0
+      associate (before => dom%walls(d)%before)
+        if (before(t + 1) == before(t)) return
+        taker = 1 + int(nthread*((before(t) + (before(t + 1) - before(t))*((ic - 0.5_dp)/nc))/before(nl + 1)))
+      end associate
+    end function taker
   end subroutine sweep_space
 
   !> The pieces that a sweep reads beyond the lower (side 1) or the upper end of a line.
@@ -513,20 +530,20 @@ contains
     c = dom%line0(t, d)
     if (dom%nbr(1, d) /= MPI_PROC_NULL) then
       do k = 1, size_of(seam(2))
-        call copy_piece(seam(2), k, p%f(1, c + (seam(2)%layer(k) - 1)*st), to_below)
+        call copy_piece(seam(2), k, p%f(1, dom%slot(c + (seam(2)%layer(k) - 1)*st)), to_below)
       end do
     else if (dom%reflect(1, d)) then
       do k = 1, size_of(seam(1))
-        call copy_mirrored(seam(1), k, p%f(1, c + (seam(1)%layer(k) - 1)*st), below)
+        call copy_mirrored(seam(1), k, p%f(1, dom%slot(c + (seam(1)%layer(k) - 1)*st)), below)
       end do
     end if
     if (dom%nbr(2, d) /= MPI_PROC_NULL) then
       do k = 1, size_of(seam(1))
-        call copy_piece(seam(1), k, p%f(1, c + (dom%n(d) - seam(1)%layer(k))*st), to_above)
+        call copy_piece(seam(1), k, p%f(1, dom%slot(c + (dom%n(d) - seam(1)%layer(k))*st)), to_above)
       end do
     else if (dom%reflect(2, d)) then
       do k = 1, size_of(seam(2))
-        call copy_mirrored(seam(2), k, p%f(1, c + (dom%n(d) - seam(2)%layer(k))*st), above)
+        call copy_mirrored(seam(2), k, p%f(1, dom%slot(c + (dom%n(d) - seam(2)%layer(k))*st)), above)
       end do
     end if
   contains
@@ -585,6 +602,7 @@ contains
     v0 = p%chunk(ic) - 1
     m = p%chunk(ic + 1) - p%chunk(ic)
     c0 = dom%line0(t, d)
+    if (dom%walls(d)%start(t) == dom%walls(d)%start(t + 1)) return
     ! Column h+i holds cell i. Six more columns hold what lies beyond the walls of a run.
     in_lo = n + 2*h + 1
     in_hi = in_lo + 1
@@ -592,20 +610,20 @@ contains
     out_hi = in_lo + 4
     do k = seam(1)%start(ic), seam(1)%start(ic + 1) - 1
       j = seam(1)%layer(k)
-      call take_piece(seam(1), k, beyond(1), below, p%f(1, c0 + (n - j)*st), q(1, h + 1 - j))
+      call take_piece(seam(1), k, beyond(1), below, p%f(1, dom%slot(c0 + (n - j)*st)), q(1, h + 1 - j))
     end do
     do k = seam(2)%start(ic), seam(2)%start(ic + 1) - 1
       j = seam(2)%layer(k)
-      call take_piece(seam(2), k, beyond(2), above, p%f(1, c0 + (j - 1)*st), q(1, h + n + j))
-    end do
-    do i = 1, n
-      q(1:m, h + i) = p%f(v0 + 1:v0 + m, c0 + (i - 1)*st)
+      call take_piece(seam(2), k, beyond(2), above, p%f(1, dom%slot(c0 + (j - 1)*st)), q(1, h + n + j))
     end do
     associate (wall => dom%walls(d))
       do r = wall%start(t), wall%start(t + 1) - 1
         i0 = max(wall%a(r), 1)
         i1 = min(wall%b(r), n)
         nloc = i1 - i0 + 1
+        do i = i0, i1
+          q(1:m, h + i) = p%f(v0 + 1:v0 + m, dom%slot(c0 + (i - 1)*st))
+        end do
         if (wall%lo(r) /= 0) then
           call inflow_column(wall%lo(r), q(1:m, in_lo))
           call extrapolate(m, q(1, h + wall%a(r)), q(1, h + min(wall%a(r) + 1, wall%b(r))), &
@@ -638,7 +656,7 @@ contains
             down = wall%lo(r); outflow = out_lo
           end if
           do k = 1, nloc
-            dst(k) = c0 + (merge(i0 + k - 1, i1 - k + 1, forward) - 1)*st
+            dst(k) = dom%slot(c0 + (merge(i0 + k - 1, i1 - k + 1, forward) - 1)*st)
           end do
           jin(g0:g1) = -1
           if (up /= 0) jin(g0:g1) = min(first - 1 + shift(v0 + g0:v0 + g1), nloc)
@@ -674,18 +692,17 @@ contains
           end if
           g0 = g1 + 1
         end do
+        if (.not. count) cycle
+        do i = i0, i1
+          total = 0
+          !$omp simd reduction(+:total)
+          do k = v0 + 1, v0 + m
+            total = total + p%f(k, dom%slot(c0 + (i - 1)*st))
+          end do
+          part(dom%slot(c0 + (i - 1)*st), ic) = total
+        end do
       end do
     end associate
-    if (count) then
-      do i = 1, n
-        total = 0
-        !$omp simd reduction(+:total)
-        do k = v0 + 1, v0 + m
-          total = total + p%f(k, c0 + (i - 1)*st)
-        end do
-        part(c0 + (i - 1)*st, ic) = total
-      end do
-    end if
   contains
     !> Piece k of a layer into its column, from the parcel or from the cell f at the other end of the line.
     subroutine take_piece(s, k, from, a, f, col)
@@ -824,8 +841,7 @@ contains
     type(kick_t), intent(in) :: plan
     real(dp), intent(in) :: e(:, :), b(3)
     real(dp), allocatable :: work(:), v1(:), v2(:), v3(:)
-    integer :: c, k, n1, n2, n3, i1, i2, i3
-    logical, allocatable :: fluid(:)
+    integer :: c, k, l, n1, n2, n3
     n1 = p%cfg%nv(1)
     n2 = p%cfg%nv(2)
     n3 = p%cfg%nv(3)
@@ -833,23 +849,13 @@ contains
     v2 = p%cfg%vlo(2) + ([(k, k=1, n2)] - 0.5_dp)*p%cfg%dv(2)
     v3 = p%cfg%vlo(3) + ([(k, k=1, n3)] - 0.5_dp)*p%cfg%dv(3)
     p%counted = .false.
-    allocate (fluid(dom%ncell))
-    c = 0
-    do i3 = 1, dom%n(3)
-      do i2 = 1, dom%n(2)
-        do i1 = 1, dom%n(1)
-          c = c + 1
-          fluid(c) = dom%solid(dom%off(1) + i1, dom%off(2) + i2, dom%off(3) + i3) == 0
-        end do
-      end do
-    end do
-    !$omp parallel private(work, k)
+    !$omp parallel private(work, k, c)
     allocate (work(n1*(max(n2, n3) + 1)))
     !$omp do schedule(static)
-    do c = 1, dom%ncell
-      if (.not. fluid(c)) cycle
+    do l = 1, dom%nfluid
+      c = dom%order(l)
       do k = 1, plan%n
-        call kick_cell(p%f(1, c), n1, n2, n3, plan%dim(k), plan%tau(k)*p%cfg%q/p%cfg%m/p%cfg%dv(plan%dim(k)), &
+        call kick_cell(p%f(1, l), n1, n2, n3, plan%dim(k), plan%tau(k)*p%cfg%q/p%cfg%m/p%cfg%dv(plan%dim(k)), &
                        e(:, c), b, v1, v2, v3, p%limiter, work)
       end do
     end do
@@ -883,29 +889,31 @@ contains
   ! ---- moments -------------------------------------------------------
 
   !> Per cell: density (1), flux (2:4), <v_i v_i> times density (5:7) and the integral of f^2 (8).
-  subroutine moments(p, a)
+  subroutine moments(p, dom, a)
     type(plasma_t), intent(in) :: p
+    type(domain_t), intent(in) :: dom
     real(dp), intent(out) :: a(:, :)
-    integer :: c, iv
+    integer :: l, iv
     real(dp) :: g, s0, s1, s2, s3, s4, s5, s6, s7
+    a = 0
     if (size(a, 1) == 1) then
       !$omp parallel do private(iv, s0) schedule(static)
-      do c = 1, size(p%f, 2)
+      do l = 1, dom%nfluid
         s0 = 0
         !$omp simd reduction(+:s0)
         do iv = 1, p%nv
-          s0 = s0 + p%f(iv, c)
+          s0 = s0 + p%f(iv, l)
         end do
-        a(1, c) = s0*p%dvol
+        a(1, dom%order(l)) = s0*p%dvol
       end do
       return
     end if
     !$omp parallel do private(iv, g, s0, s1, s2, s3, s4, s5, s6, s7) schedule(static)
-    do c = 1, size(p%f, 2)
+    do l = 1, dom%nfluid
       s0 = 0; s1 = 0; s2 = 0; s3 = 0; s4 = 0; s5 = 0; s6 = 0; s7 = 0
       !$omp simd reduction(+:s0, s1, s2, s3, s4, s5, s6, s7) private(g)
       do iv = 1, p%nv
-        g = p%f(iv, c)
+        g = p%f(iv, l)
         s0 = s0 + g
         s1 = s1 + g*p%v(iv, 1)
         s2 = s2 + g*p%v(iv, 2)
@@ -915,7 +923,7 @@ contains
         s6 = s6 + g*p%v(iv, 3)**2
         s7 = s7 + g*g
       end do
-      a(:, c) = [s0, s1, s2, s3, s4, s5, s6, s7]*p%dvol
+      a(:, dom%order(l)) = [s0, s1, s2, s3, s4, s5, s6, s7]*p%dvol
     end do
   end subroutine moments
 

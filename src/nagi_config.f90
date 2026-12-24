@@ -73,6 +73,7 @@ module nagi_config
     type(units_t) :: units
     integer :: ndim = 1, vdim = 1
     integer :: cells(3) = 1, ranks(3) = 0
+    logical :: balance = .true.         ! blocks with equal numbers of fluid cells, not of cells
     real(dp) :: lower(3) = -0.5_dp, upper(3) = 0.5_dp, dx(3) = 1
     real(dp) :: dt = 0
     integer :: steps = 0, limiter = LIMIT_MP
@@ -184,7 +185,7 @@ contains
     type(toml_table), pointer :: t
     integer :: n, m
     call need_table(top, 'grid', t)
-    call only(t, 'grid', [character(24) :: 'cells', 'lower', 'upper', 'ranks'])
+    call only(t, 'grid', [character(24) :: 'cells', 'lower', 'upper', 'ranks', 'balance'])
     call whole_list(t, 'grid', 'cells', cfg%cells, n)
     cfg%ndim = n
     call number_list(t, 'grid', 'lower', cfg%lower, m)
@@ -199,6 +200,7 @@ contains
       if (m /= n) call input_error('grid.ranks must have '//itoa(n)//' values')
       cfg%ranks(n + 1:3) = 1
     end if
+    cfg%balance = flag(t, 'grid', 'balance', .true.)
   end subroutine read_grid
 
   subroutine read_boundary(top, cfg)

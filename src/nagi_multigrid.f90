@@ -50,13 +50,13 @@ contains
     type(level_t), allocatable :: level(:)
     real(dp), allocatable :: w(:, :), wc(:, :), gc(:, :, :), strength(:)
     integer, allocatable :: length(:, :)        ! (coordinate, d) cells of the blocks along d
-    integer :: k, d, side, c, nglob(3), ierr, off
+    integer :: k, d, side, c, nglob(3), ierr
     logical :: wide(3)
     allocate (level(MAX_LEVELS), length(0:maxval(dom%dims) - 1, 3), w(dom%ncell, 3))
     length = 0
     do d = 1, 3
       do c = 0, dom%dims(d) - 1
-        call block_range(dom%nglob(d), dom%dims(d), c, off, length(c, d))
+        length(c, d) = dom%border(c + 1, d) - dom%border(c, d)
       end do
     end do
     associate (l => level(1))

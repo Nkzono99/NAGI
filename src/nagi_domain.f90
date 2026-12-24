@@ -9,7 +9,7 @@ module nagi_domain
   use nagi_config
   implicit none
   private
-  public :: domain_t, walls_t, init_domain, block_range, estimate_halo, fill_ghosts, sync_faces, gather_cells
+  public :: domain_t, walls_t, init_domain, estimate_halo, fill_ghosts, sync_faces, gather_cells
   public :: body_surface, surface_name, line_index, find_face, surface_normal
 
   !> Faces between a fluid cell and a solid (a body, or a domain face that takes particles).
@@ -23,6 +23,7 @@ module nagi_domain
     ! Runs of fluid cells that reach this block: line t has the runs start(t)..start(t+1)-1.
     ! A run a..b ends at a wall (lo, hi > 0) or at the end of the ghost layers (0).
     integer, allocatable :: start(:), a(:), b(:), lo(:), hi(:)
+    integer, allocatable :: before(:)     ! fluid cells of this block in the lines before line t
   end type walls_t
 
   type :: domain_t
@@ -36,12 +37,18 @@ module nagi_domain
     real(dp) :: lo(3) = 0, dx(3) = 1, volume = 1
     integer :: stride(3) = 1, nline(3) = 1
     integer, allocatable :: line0(:, :)
+    integer, allocatable :: border(:, :)  ! (0:, d): block k = 0.. along d has the cells border(k)+1..border(k+1)
     integer(i1), allocatable :: solid(:, :, :)   ! whole grid: 0 fluid, b body b
+    integer :: nfluid = 0
+    integer, allocatable :: order(:)      ! the cells of this block, the nfluid fluid ones first
+    integer, allocatable :: slot(:)       ! place of each cell in order; nfluid+1 for all solid cells
     type(walls_t) :: walls(3)
     logical :: any_body = .false.
     logical :: reservoir(6) = .false.     ! domain faces that let the reservoir in
     logical :: reflect(2, 3) = .false.
   end type domain_t
+
+  integer(i1), parameter :: FLUID_WORK = 20, SOLID_WORK = 1
 
 contains
 
@@ -84,25 +91,16 @@ contains
       dom%reservoir(2*d - 1:2*d) = cfg%face(:, d)%particles == P_RESERVOIR
       dom%reflect(:, d) = cfg%face(:, d)%particles == P_REFLECT
     end do
-    call MPI_Comm_size(MPI_COMM_WORLD, dom%nranks, ierr)
-    dom%dims = cfg%ranks
-    if (any(cfg%ranks(1:cfg%ndim) == 0)) then
-      call choose_dims(dom%nranks, cfg%cells, h, cfg%ndim, dom%dims)
-    else if (product(cfg%ranks) /= dom%nranks) then
-      call input_error('grid.ranks multiply to '//itoa(product(cfg%ranks))//' but the job has ' &
-                       //itoa(dom%nranks)//' MPI ranks')
-    end if
-    do d = 1, cfg%ndim
-      if (cfg%cells(d)/dom%dims(d) < h(d)) call input_error('a block has '//itoa(cfg%cells(d)/dom%dims(d))// &
-          ' cells along x'//itoa(d)//' but a sweep needs '//itoa(h(d))//'; use fewer ranks or a smaller dt')
-    end do
+    call place_bodies(dom, cfg)
+    call cut_grid(dom, cfg)
     per = dom%periodic
     call MPI_Cart_create(MPI_COMM_WORLD, 3, dom%dims, per, .false., dom%comm, ierr)
     call MPI_Comm_rank(dom%comm, dom%rank, ierr)
     call MPI_Cart_coords(dom%comm, dom%rank, 3, dom%coords, ierr)
     do d = 1, 3
       call MPI_Cart_shift(dom%comm, d - 1, 1, dom%nbr(1, d), dom%nbr(2, d), ierr)
-      call block_range(dom%nglob(d), dom%dims(d), dom%coords(d), dom%off(d), dom%n(d))
+      dom%off(d) = dom%border(dom%coords(d), d)
+      dom%n(d) = dom%border(dom%coords(d) + 1, d) - dom%off(d)
     end do
     dom%ncell = product(dom%n)
     dom%stride = [1, dom%n(1), dom%n(1)*dom%n(2)]
@@ -130,7 +128,7 @@ contains
         dom%line0(t, 3) = cell(i1_, i2, 1)
       end do
     end do
-    call place_bodies(dom, cfg)
+    call order_cells(dom)
     do d = 1, cfg%ndim
       call find_walls(dom, cfg, d)
       call find_runs(dom, cfg, d)
@@ -142,45 +140,202 @@ contains
     end function cell
   end subroutine init_domain
 
-  pure subroutine block_range(n, parts, k, off, len)
-    integer, intent(in) :: n, parts, k
-    integer, intent(out) :: off, len
-    len = n/parts
-    off = k*len + min(k, mod(n, parts))
-    if (k < mod(n, parts)) len = len + 1
-  end subroutine block_range
+  ! ---- the cut into blocks ------------------------------------------
 
-  !> The cut with the least halo volume among those whose blocks hold the ghost cells.
-  subroutine choose_dims(nranks, cells, h, ndim, dims)
-    integer, intent(in) :: nranks, cells(3), h(3), ndim
-    integer, intent(out) :: dims(3)
-    integer :: a, b, c, d, t(3)
-    real(dp) :: cost, best
-    best = huge(best)
-    dims = 0
-    do a = 1, nranks
-      if (mod(nranks, a) /= 0) cycle
-      do b = 1, nranks/a
-        if (mod(nranks/a, b) /= 0) cycle
-        c = nranks/a/b
-        t = [a, b, c]
-        if (any(t(ndim + 1:3) > 1)) cycle
-        if (any(cells(1:ndim)/t(1:ndim) < h(1:ndim))) cycle
-        cost = 0
-        do d = 1, ndim
-          if (t(d) > 1) cost = cost + 2.0_dp*h(d)*t(d)/cells(d)
+  !> Choose dims and the borders of the blocks. Work means fluid cells: a sweep passes over solid ones,
+  !> which only take part in messages and in the field solver.
+  subroutine cut_grid(dom, cfg)
+    type(domain_t), intent(inout) :: dom
+    type(config_t), intent(in) :: cfg
+    integer :: a, b, c, n, k, d, t(3), ierr
+    integer, allocatable :: dims(:, :), border(:, :)
+    real(dp), allocatable :: halo(:), least(:)
+    real(dp) :: best, largest, mean
+    integer(i1), allocatable :: work(:, :, :)
+    call MPI_Comm_size(MPI_COMM_WORLD, dom%nranks, ierr)
+    n = dom%nranks
+    if (all(cfg%ranks(1:cfg%ndim) > 0)) then
+      if (product(cfg%ranks) /= n) call input_error('grid.ranks multiply to '//itoa(product(cfg%ranks))// &
+          ' but the job has '//itoa(n)//' MPI ranks')
+      do d = 1, cfg%ndim
+        if (cfg%cells(d)/cfg%ranks(d) < dom%h(d)) call input_error('a block has '//itoa(cfg%cells(d)/cfg%ranks(d))// &
+            ' cells along x'//itoa(d)//' but a sweep needs '//itoa(dom%h(d))//'; use fewer ranks or a smaller dt')
+      end do
+      dims = reshape(cfg%ranks, [3, 1])
+    else
+      allocate (dims(3, 0))
+      do a = 1, n
+        if (mod(n, a) /= 0) cycle
+        do b = 1, n/a
+          if (mod(n/a, b) /= 0) cycle
+          t = [a, b, n/a/b]
+          if (any(t(cfg%ndim + 1:3) > 1)) cycle
+          if (any(cfg%cells(1:cfg%ndim)/t(1:cfg%ndim) < dom%h(1:cfg%ndim))) cycle
+          dims = reshape([dims, t], [3, size(dims, 2) + 1])
         end do
-        ! The slowest rank has the largest block.
-        cost = (1 + cost)*product(real((cells(1:ndim) + t(1:ndim) - 1)/t(1:ndim), dp))
-        if (cost < best*(1 - 1.0e-12_dp)) then
-          best = cost
-          dims = t
-        end if
+      end do
+      if (size(dims, 2) == 0) call input_error(itoa(n)//' MPI ranks do not fit the grid: a sweep reads ' &
+          //itoa(maxval(dom%h))//' ghost cells, and a block cannot be narrower; use fewer ranks or a smaller dt')
+    end if
+    allocate (work(dom%nglob(1), dom%nglob(2), dom%nglob(3)))
+    work = FLUID_WORK
+    if (cfg%balance) where (dom%solid /= 0) work = SOLID_WORK
+    mean = sum(int(work, i8))/real(n, dp)
+    allocate (halo(size(dims, 2)), least(size(dims, 2)))
+    do k = 1, size(dims, 2)
+      halo(k) = sum(2.0_dp*dom%h*dims(:, k)/dom%nglob, mask=dims(:, k) > 1)
+      least(k) = (1 + halo(k))*mean
+    end do
+    ! The slowest rank counts, with its ghost cells. Try the most promising cuts first.
+    best = huge(best)
+    do
+      k = minloc(least, dim=1)
+      if (least(k) >= best) exit
+      call place_borders(work, dims(:, k), dom%h, border, largest)
+      if ((1 + halo(k))*largest < best*(1 - 1.0e-12_dp)) then
+        best = (1 + halo(k))*largest
+        dom%dims = dims(:, k)
+        dom%border = border
+      end if
+      least(k) = huge(best)
+      if (all(least >= huge(best))) exit
+    end do
+  end subroutine cut_grid
+
+  !> Borders that leave the largest block the least work, no block narrower than h. Where borders along
+  !> the other directions are given, the best along one can be found; take the directions in turn.
+  subroutine place_borders(work, dims, h, border, largest)
+    integer(i1), intent(in) :: work(:, :, :)
+    integer, intent(in) :: dims(3), h(3)
+    integer, allocatable, intent(out) :: border(:, :)
+    real(dp), intent(out) :: largest
+    integer(i8), allocatable :: s(:, :)
+    integer, allocatable :: line(:)
+    integer :: d, k, pass
+    real(dp) :: old, now
+    allocate (border(0:maxval(dims), 3))
+    do d = 1, 3
+      border(:, d) = size(work, d)
+      border(0:dims(d), d) = [(even_border(size(work, d), dims(d), k), k=0, dims(d))]
+    end do
+    d = maxloc(dims, dim=1)
+    call add_up(work, border, dims, d, s)
+    largest = heaviest(s, border(0:dims(d), d))
+    if (all(work == work(1, 1, 1))) return
+    do pass = 1, 20
+      old = largest
+      do d = 1, 3
+        if (dims(d) == 1) cycle
+        call add_up(work, border, dims, d, s)
+        call cut_line(s, h(d), border(0:dims(d), d), line)
+        now = heaviest(s, line)
+        if (now >= largest) cycle
+        largest = now
+        border(0:dims(d), d) = line
+      end do
+      if (largest > 0.999_dp*old) exit
+    end do
+  end subroutine place_borders
+
+  !> Border k of n cells in equal parts; the first parts get the cells left over.
+  pure integer function even_border(n, parts, k)
+    integer, intent(in) :: n, parts, k
+    even_border = k*(n/parts) + min(k, mod(n, parts))
+  end function even_border
+
+  !> s(i, row): work in the slices 1..i across d, a row for each block of the other directions.
+  subroutine add_up(work, border, dims, d, s)
+    integer(i1), intent(in) :: work(:, :, :)
+    integer, intent(in) :: border(0:, :), dims(3), d
+    integer(i8), allocatable, intent(out) :: s(:, :)
+    integer :: i, j, k, e, row(maxval(shape(work)), 3), step
+    step = 1
+    row = 0
+    do e = 1, 3
+      if (e == d) cycle
+      do k = 1, dims(e)
+        row(border(k - 1, e) + 1:border(k, e), e) = (k - 1)*step
+      end do
+      step = step*dims(e)
+    end do
+    allocate (s(0:size(work, d), step))
+    s = 0
+    do k = 1, size(work, 3)
+      do j = 1, size(work, 2)
+        do i = 1, size(work, 1)
+          associate (at => merge(i, merge(j, k, d == 2), d == 1), r => 1 + row(i, 1) + row(j, 2) + row(k, 3))
+            s(at, r) = s(at, r) + work(i, j, k)
+          end associate
+        end do
       end do
     end do
-    if (dims(1) == 0) call input_error(itoa(nranks)//' MPI ranks do not fit the grid: a sweep reads ' &
-        //itoa(maxval(h(1:ndim)))//' ghost cells, and a block cannot be narrower; use fewer ranks or a smaller dt')
-  end subroutine choose_dims
+    do i = 1, size(work, d)
+      s(i, :) = s(i, :) + s(i - 1, :)
+    end do
+  end subroutine add_up
+
+  !> Work of the largest block between the borders c.
+  pure real(dp) function heaviest(s, c)
+    integer(i8), intent(in) :: s(0:, :)
+    integer, intent(in) :: c(0:)
+    integer :: k
+    heaviest = 0
+    do k = 1, size(c) - 1
+      heaviest = max(heaviest, real(maxval(s(c(k), :) - s(c(k - 1), :)), dp))
+    end do
+  end function heaviest
+
+  !> Cut a line of slices so that the largest block has the least work, within half a percent. The
+  !> borders stay as near to an even cut as this allows.
+  subroutine cut_line(s, h, now, c)
+    integer(i8), intent(in) :: s(0:, :)
+    integer, intent(in) :: h, now(0:)
+    integer, allocatable, intent(out) :: c(:)
+    integer :: low(0:size(now) - 1), n, p, k, j
+    integer(i8) :: lo, hi, mid
+    n = ubound(s, 1)
+    p = size(now) - 1
+    lo = maxval(s(n, :))/p
+    hi = nint(heaviest(s, now), i8)
+    do while (hi - lo > hi/200)
+      mid = (lo + hi)/2
+      if (fits(mid)) then
+        hi = mid
+      else
+        lo = mid
+      end if
+    end do
+    allocate (c(0:p))
+    c = now
+    if (.not. fits(hi)) return
+    c(0) = 0
+    do k = 1, p - 1
+      j = min(c(k - 1) + h, n)
+      do while (j < n)
+        if (any(s(j + 1, :) - s(c(k - 1), :) > hi)) exit
+        j = j + 1
+      end do
+      c(k) = min(max(even_border(n, p, k), low(k), c(k - 1) + h), j, n - h*(p - k))
+    end do
+  contains
+    !> Whether p blocks of at most this work hold all slices; low: how far down each border can go.
+    logical function fits(limit)
+      integer(i8), intent(in) :: limit
+      integer :: k, j
+      fits = .false.
+      low(p) = n
+      do k = p - 1, 0, -1
+        j = low(k + 1)
+        do while (j > h*k)
+          if (any(s(low(k + 1), :) - s(j - 1, :) > limit)) exit
+          j = j - 1
+        end do
+        if (j > low(k + 1) - h) return
+        low(k) = j
+      end do
+      fits = low(0) == 0
+    end function fits
+  end subroutine cut_line
 
   ! ---- bodies --------------------------------------------------------
 
@@ -228,6 +383,18 @@ contains
     end do
     if (all(dom%solid /= 0)) call input_error('the bodies fill the whole grid')
   end subroutine place_bodies
+
+  subroutine order_cells(dom)
+    type(domain_t), intent(inout) :: dom
+    integer :: c
+    logical :: fluid(dom%ncell)
+    fluid = reshape(dom%solid(dom%off(1) + 1:dom%off(1) + dom%n(1), dom%off(2) + 1:dom%off(2) + dom%n(2), &
+                              dom%off(3) + 1:dom%off(3) + dom%n(3)) == 0, [dom%ncell])
+    dom%nfluid = count(fluid)
+    dom%order = [pack([(c, c=1, dom%ncell)], fluid), pack([(c, c=1, dom%ncell)], .not. fluid)]
+    allocate (dom%slot(dom%ncell))
+    dom%slot(dom%order) = min([(c, c=1, dom%ncell)], dom%nfluid + 1)
+  end subroutine order_cells
 
   !> A NumPy file of 1-byte integers with the shape of the grid (x1 first).
   subroutine read_mask(path, n, mask)
@@ -427,7 +594,7 @@ contains
     n = dom%n(d)
     h = dom%h(d)
     associate (w => dom%walls(d))
-      allocate (w%start(dom%nline(d) + 1))
+      allocate (w%start(dom%nline(d) + 1), w%before(dom%nline(d) + 1))
       do pass = 1, 2
         nr = 0
         do t = 1, dom%nline(d)
@@ -463,6 +630,13 @@ contains
           w%start(dom%nline(d) + 1) = nr + 1
           allocate (w%a(nr), w%b(nr), w%lo(nr), w%hi(nr))
         end if
+      end do
+      w%before(1) = 0
+      do t = 1, dom%nline(d)
+        w%before(t + 1) = w%before(t)
+        do i = w%start(t), w%start(t + 1) - 1
+          w%before(t + 1) = w%before(t + 1) + min(w%b(i), n) - max(w%a(i), 1) + 1
+        end do
       end do
     end associate
   end subroutine find_runs
@@ -554,7 +728,8 @@ contains
     do r = 0, dom%nranks - 1
       call MPI_Cart_coords(dom%comm, r, 3, c, ierr)
       do d = 1, 3
-        call block_range(dom%nglob(d), dom%dims(d), c(d), off(d), n(d))
+        off(d) = dom%border(c(d), d)
+        n(d) = dom%border(c(d) + 1, d) - off(d)
       end do
       if (r == 0) then
         buf = a

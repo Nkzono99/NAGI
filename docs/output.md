@@ -5,7 +5,7 @@
 | ファイル | 中身 |
 |---|---|
 | `status.json` | `running`、`completed`、`stopped`（時間切れ。checkpoint あり）と、進んだ step、時間の内訳 |
-| `run.json` | 格子、粒子種、単位、rank と thread の数、版 |
+| `run.json` | 格子、粒子種、単位、rank と thread の数、rank の境目（`borders`: 方向ごとに、0 から始まるセル番号）、版 |
 | `input.toml` | 使った入力の写し |
 | `history.csv` | 全体の量（下の表） |
 | `surfaces.csv` | 物体と端ごとの、プラズマに接する面の平均の電位と、電荷。導体の電荷は表面の電場から求める。電位・電場を指定した端の電荷は数えず 0 |

@@ -76,6 +76,7 @@ contains
     sim%q_body = 0
     sim%e = 0
     call init_poisson(sim%ps, sim%dom, cfg)
+    call report_cut(sim)
     allocate (sim%number0(size(cfg%species)))
     call count_particles(sim, sim%number0)
     if (sim%dom%rank == 0) call make_directory(trim(cfg%output)//'/fields')
@@ -90,13 +91,31 @@ contains
     call open_output(sim)
   end subroutine setup
 
+  !> How even the blocks are, and what the fullest rank holds.
+  subroutine report_cut(sim)
+    type(simulation_t), intent(in) :: sim
+    real(dp) :: mine(2), most(2), total
+    integer :: ierr, s
+    mine = [real(sim%dom%nfluid, dp), 0.0_dp]
+    do s = 1, size(sim%plasma)
+      mine(2) = mine(2) + 8.0_dp*size(sim%plasma(s)%f, kind=i8)/2.0_dp**30
+    end do
+    call MPI_Allreduce(mine, most, 2, MPI_DOUBLE_PRECISION, MPI_MAX, sim%dom%comm, ierr)
+    call MPI_Allreduce(mine(1), total, 1, MPI_DOUBLE_PRECISION, MPI_SUM, sim%dom%comm, ierr)
+    if (sim%dom%rank /= 0 .or. sim%dom%nranks == 1) return
+    write (output_unit, '(a,*(i0,:," x "))', advance='no') '  cut into ', sim%dom%dims(1:sim%dom%ndim)
+    write (output_unit, '(a,f5.2,a,f9.3,a)') ' blocks; the largest has', most(1)*sim%dom%nranks/total, &
+      ' times the mean number of fluid cells and holds', most(2), ' GiB of distribution'
+    flush (output_unit)
+  end subroutine report_cut
+
   subroutine count_particles(sim, n)
     type(simulation_t), intent(in) :: sim
     real(dp), intent(out) :: n(:)
     real(dp) :: a(1, sim%dom%ncell), mine(size(n))
     integer :: s, ierr
     do s = 1, size(sim%plasma)
-      call moments(sim%plasma(s), a)
+      call moments(sim%plasma(s), sim%dom, a)
       mine(s) = sum(a)*sim%dom%volume
     end do
     call MPI_Allreduce(mine, n, size(n), MPI_DOUBLE_PRECISION, MPI_SUM, sim%dom%comm, ierr)
@@ -210,7 +229,7 @@ contains
       charge = 0
       do s = 1, size(sim%plasma)
         call sweep_space(sim%plasma(s), sim%dom, d, dt, charge, count=k == sim%dom%ndim)
-        sim%updates = sim%updates + int(sim%plasma(s)%nv, i8)*sim%dom%ncell
+        sim%updates = sim%updates + int(sim%plasma(s)%nv, i8)*sim%dom%nfluid
       end do
       ! Charge that landed: on a conductor it joins the body, on an insulator it stays on the face,
       ! on a face with a given potential or field it leaves through the circuit.
@@ -253,7 +272,7 @@ contains
       if (sim%plasma(s)%counted) then
         rho = rho + sim%plasma(s)%cfg%q*sim%plasma(s)%density
       else
-        call moments(sim%plasma(s), a)
+        call moments(sim%plasma(s), sim%dom, a)
         rho = rho + sim%plasma(s)%cfg%q*a(1, :)
       end if
     end do
@@ -279,7 +298,7 @@ contains
     end do
     do s = 1, size(sim%plasma)
       call kick(sim%plasma(s), sim%dom, sim%plan(s), e, sim%cfg%b0)
-      sim%updates = sim%updates + int(sim%plasma(s)%nv, i8)*sim%dom%ncell*sim%plan(s)%n
+      sim%updates = sim%updates + int(sim%plasma(s)%nv, i8)*sim%dom%nfluid*sim%plan(s)%n
     end do
     sim%seconds(T_KICK) = sim%seconds(T_KICK) + wall_time() - t0
   end subroutine move_velocity
@@ -389,7 +408,7 @@ contains
       if (c%distribution_every > 0 .and. (is_due(c%distribution_every, n) .or. final)) then
         do i = 1, size(sim%plasma)
           call write_cells(sim%dom, trim(c%output)//'/distribution/'//trim(sim%plasma(i)%cfg%name)//'_'// &
-                           step_name(n)//'.npy', sim%plasma(i)%cfg%nv, sim%plasma(i)%f, .true.)
+                           step_name(n)//'.npy', sim%plasma(i)%cfg%nv, sim%plasma(i)%f, sim%dom%slot, .true.)
         end do
       end if
     end associate
@@ -409,7 +428,7 @@ contains
     character(:), allocatable :: row, stamp
     integer :: s, k, ierr
     do s = 1, size(sim%plasma)
-      call moments(sim%plasma(s), a)
+      call moments(sim%plasma(s), sim%dom, a)
       do k = 1, NMOMENT
         mine(k) = sum(a(k, :))*sim%dom%volume
       end do
@@ -513,7 +532,7 @@ contains
       call put(rho)
     end do
     do s = 1, size(sim%plasma)
-      call moments(sim%plasma(s), a)
+      call moments(sim%plasma(s), sim%dom, a)
       rho = a(1, :)
       call put(rho)
       do d = 1, sim%cfg%vdim
@@ -552,7 +571,7 @@ contains
     type(simulation_t), intent(inout) :: sim
     integer, intent(in) :: i
     real(dp), allocatable :: a(:), total(:)
-    integer :: n(6), step(6), c, iv, at, atx, k(3), j(3), ierr, d
+    integer :: n(6), step(6), c, l, iv, at, atx, k(3), j(3), ierr, d
     real(dp) :: scale
     associate (p => sim%plasma(sim%cfg%phase(i)%species), dom => sim%dom)
       n = phase_shape(sim, i)
@@ -569,13 +588,14 @@ contains
         if (n(d) == 1) scale = scale/dom%nglob(d)
         if (n(d + 3) == 1) scale = scale*p%cfg%dv(d)
       end do
-      do c = 1, dom%ncell
+      do l = 1, dom%nfluid
+        c = dom%order(l)
         k = dom%off + [mod(c - 1, dom%n(1)), mod((c - 1)/dom%n(1), dom%n(2)), (c - 1)/(dom%n(1)*dom%n(2))]
         atx = 1 + sum(k*step(1:3))
         do iv = 1, p%nv
           j = [mod(iv - 1, p%cfg%nv(1)), mod((iv - 1)/p%cfg%nv(1), p%cfg%nv(2)), (iv - 1)/(p%cfg%nv(1)*p%cfg%nv(2))]
           at = atx + sum(j*step(4:6))
-          a(at) = a(at) + p%f(iv, c)
+          a(at) = a(at) + p%f(iv, l)
         end do
       end do
       a = a*scale
@@ -626,6 +646,11 @@ contains
       write (u, '(a)') '  "units": {"name": "'//trim(c%units%name)//'", "e": '//num(c%units%e)//', "me": '//num(c%units%me) &
         //', "eps0": '//num(c%units%eps0)//', "temperature": '//num(c%units%kt)//'},'
       write (u, '(a)') '  "ranks": '//int_list(dom%dims)//', "threads": '//num(threads)//','
+      write (u, '(a)', advance='no') '  "borders": ['
+      do i = 1, dom%ndim
+        write (u, '(a)', advance='no') trim(merge(', ', '  ', i > 1))//int_list(dom%border(0:dom%dims(i), i))
+      end do
+      write (u, '(a)') '],'
       write (u, '(a)') '  "dt": '//num(c%dt)//', "steps": '//num(c%steps)//','
       write (u, '(a)') '  "cells": '//int_list(c%cells(1:c%ndim))//','
       write (u, '(a)') '  "lower": '//real_list(c%lower(1:c%ndim))//','
@@ -748,9 +773,10 @@ contains
         end do
       end do
     end do
-    call write_cells(sim%dom, dir//'/cells.npy', [n], cells, .false.)
+    call write_cells(sim%dom, dir//'/cells.npy', [n], cells, [(c, c=1, sim%dom%ncell)], .false.)
     do s = 1, size(sim%plasma)
-      call write_cells(sim%dom, dir//'/f_'//trim(sim%plasma(s)%cfg%name)//'.npy', sim%plasma(s)%cfg%nv, sim%plasma(s)%f, .false.)
+      call write_cells(sim%dom, dir//'/f_'//trim(sim%plasma(s)%cfg%name)//'.npy', sim%plasma(s)%cfg%nv, sim%plasma(s)%f, &
+                       sim%dom%slot, .false.)
       flux(1, :, s) = sim%plasma(s)%absorbed
       flux(2, :, s) = sim%plasma(s)%emitted
     end do
@@ -810,7 +836,7 @@ contains
     if (size(sim%ps%float) > 0) sim%ps%v(sim%ps%float) = qv(size(sim%q_body) + 1 + sim%ps%float)
     n = 4 + 2*sim%dom%ndim
     allocate (cells(n, sim%dom%ncell))
-    call read_cells(sim%dom, dir//'/cells.npy', [n], cells)
+    call read_cells(sim%dom, dir//'/cells.npy', [n], cells, [(c, c=1, sim%dom%ncell)])
     sim%ps%phi = cells(1, :)
     sim%ps%before = cells(2, :)
     if (allocated(sim%ps%base)) then
@@ -828,7 +854,9 @@ contains
       end do
     end do
     do s = 1, size(sim%plasma)
-      call read_cells(sim%dom, dir//'/f_'//trim(sim%plasma(s)%cfg%name)//'.npy', sim%plasma(s)%cfg%nv, sim%plasma(s)%f)
+      call read_cells(sim%dom, dir//'/f_'//trim(sim%plasma(s)%cfg%name)//'.npy', sim%plasma(s)%cfg%nv, sim%plasma(s)%f, &
+                      sim%dom%slot)
+      sim%plasma(s)%f(:, sim%dom%nfluid + 1) = 0
       sim%plasma(s)%absorbed = 0
       sim%plasma(s)%emitted = 0
       if (sim%dom%rank == 0) then
