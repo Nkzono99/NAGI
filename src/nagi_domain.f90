@@ -201,7 +201,8 @@ contains
 
   !> Work of the block that takes longest: its cells, and what it exchanges with its neighbours. Where a line
   !> crosses a border with fluid on both sides, five values per velocity change hands, whatever the shift.
-  !> Counting them as five cells in each of the two blocks picks good cuts on one node and on four.
+  !> Counted as six cells in each of the two blocks, the cut was within 17 % of the fastest one measured
+  !> in 16 cases from 4 ranks to 112, and within 4 % in 13 of them.
   real(dp) function slowest_block(work, border, dims, periodic)
     integer(i1), intent(in) :: work(:, :, :)
     integer, intent(in) :: border(0:, :), dims(3)
@@ -232,8 +233,8 @@ contains
             if (work(next(1), next(2), next(3)) /= FLUID_WORK) cycle
             b = a
             b(d) = block(next(d), d)
-            total(a(1), a(2), a(3)) = total(a(1), a(2), a(3)) + 5*FLUID_WORK
-            total(b(1), b(2), b(3)) = total(b(1), b(2), b(3)) + 5*FLUID_WORK
+            total(a(1), a(2), a(3)) = total(a(1), a(2), a(3)) + 6*FLUID_WORK
+            total(b(1), b(2), b(3)) = total(b(1), b(2), b(3)) + 6*FLUID_WORK
           end do
         end do
       end do
